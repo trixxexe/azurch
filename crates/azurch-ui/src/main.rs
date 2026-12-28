@@ -2,10 +2,18 @@
 
 extern crate gpui_kit as gpui;
 
+mod actions;
 mod app;
+mod events;
 mod icons;
+mod keyboard;
+mod preview_actions;
 mod settings;
+mod shell_actions;
+mod state;
 mod theme;
+mod views;
+mod widgets;
 
 use app::AzurchApp;
 use azurch_core::AzurchEngine;

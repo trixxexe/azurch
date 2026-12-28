@@ -1,0 +1,287 @@
+use crate::app::AzurchApp;
+use crate::settings::{RowDensity, ThemeKind};
+use crate::state::Page;
+use crate::theme::{format_timestamp, AzurchPalette};
+use azurch_core::query::{SortColumn, SortDirection};
+use gpui_kit::{px, ClipboardItem, Context, Window};
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+
+impl AzurchApp {
+    pub(crate) fn toggle_sort(&mut self, col: SortColumn, cx: &mut Context<Self>) {
+        if self.sort_col == col {
+            self.sort_dir = match self.sort_dir {
+                SortDirection::Asc => SortDirection::Desc,
+                SortDirection::Desc => SortDirection::Asc,
+            };
+        } else {
+            self.sort_col = col;
+            self.sort_dir = match col {
+                SortColumn::Size | SortColumn::Modified | SortColumn::Relevance => {
+                    SortDirection::Desc
+                }
+                SortColumn::Name | SortColumn::Extension => SortDirection::Asc,
+            };
+        }
+        self.sync_active_tab();
+        self.run_search(true, cx);
+    }
+
+    pub(crate) fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.settings.show_preview = !self.settings.show_preview;
+        let target = if self.settings.show_preview {
+            self.settings.preview_width
+        } else {
+            0.0
+        };
+        self.preview_anim.animate_to(target);
+        if self.settings.show_preview
+            && let Some(i) = self.selected_idx
+        {
+            self.select_index(i, cx);
+        }
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn apply_syntax_snippet(
+        &mut self,
+        snippet: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current = self.raw_query.trim_end().to_string();
+        let next = if current.is_empty() {
+            format!("{snippet} ")
+        } else {
+            format!("{current} {snippet} ")
+        };
+        self.search_input.update(cx, |state, cx| {
+            state.set_value(next.clone(), window, cx);
+            state.focus(window, cx);
+        });
+        self.raw_query = next;
+        self.show_suggest = false;
+        self.page = Page::Search;
+        self.sync_active_tab();
+        self.run_search(true, cx);
+    }
+
+    pub(crate) fn scope_to_selected_folder(&mut self, cx: &mut Context<Self>) {
+        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+            let target = if row.entry.is_dir {
+                row.entry.full_path.clone()
+            } else {
+                row.entry.parent_path.clone()
+            };
+            if !target.is_empty() {
+                self.folder_scope = Some(target);
+                self.page = Page::Search;
+                self.sync_active_tab();
+                self.run_search(true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn toggle_pin_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+            let path = row.entry.full_path.clone();
+            let name = row.entry.name.clone();
+            let pinned = self.settings.toggle_pin(&path);
+            self.settings.save();
+            self.status_note = if pinned {
+                format!("Pinned {name}")
+            } else {
+                format!("Unpinned {name}")
+            };
+            if self.page == Page::Pinned {
+                self.load_pinned_results(false, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    pub(crate) fn add_exclusion_from_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let val = self.excl_input.read(cx).value().trim().to_string();
+        if val.is_empty() {
+            return;
+        }
+        if !self
+            .settings
+            .exclude_patterns
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&val))
+        {
+            self.settings.exclude_patterns.push(val);
+            self.settings.save();
+        }
+        self.excl_input
+            .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+        cx.notify();
+    }
+
+    pub(crate) fn remove_exclusion(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.settings.exclude_patterns.len() {
+            self.settings.exclude_patterns.remove(idx);
+            self.settings.save();
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn export_results_csv(&mut self, cx: &mut Context<Self>) {
+        if self.results.is_empty() {
+            return;
+        }
+        let dir = dirs::desktop_dir()
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let out_path = dir.join(format!("azurch_export_{ts}.csv"));
+        let res = (|| -> std::io::Result<usize> {
+            let mut f = File::create(&out_path)?;
+            writeln!(f, "name,path,extension,size_bytes,modified")?;
+            for row in &self.results {
+                let e = &row.entry;
+                let esc_name = e.name.replace('"', "\"\"");
+                let esc_path = e.full_path.replace('"', "\"\"");
+                let esc_ext = e.extension.replace('"', "\"\"");
+                let mtime = format_timestamp(e.modified_secs);
+                writeln!(
+                    f,
+                    "\"{esc_name}\",\"{esc_path}\",\"{esc_ext}\",{},\"{mtime}\"",
+                    e.size
+                )?;
+            }
+            f.flush()?;
+            Ok(self.results.len())
+        })();
+        match res {
+            Ok(count) => {
+                let p_str = out_path.to_string_lossy().into_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(p_str.clone()));
+                self.status_note = format!("Exported {count} rows -> {p_str}");
+            }
+            Err(err) => self.status_note = format!("CSV export failed: {err}"),
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn set_theme(
+        &mut self,
+        theme: ThemeKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.theme = theme;
+        self.palette = AzurchPalette::for_theme(theme);
+        self.palette.sync_platform(Some(window), cx);
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_scale(&mut self, scale: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.ui_scale = scale.clamp(80, 140);
+        window.set_rem_size(px(16.0 * (self.settings.ui_scale as f32 / 100.0)));
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_density(&mut self, density: RowDensity, cx: &mut Context<Self>) {
+        self.settings.density = density;
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn open_selected(&mut self) {
+        if !self.raw_query.trim().is_empty() {
+            self.settings.push_recent_query(&self.raw_query);
+        }
+        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+            self.settings.bump_frecency(&row.entry.full_path);
+            self.settings.save();
+            let _ = azurch_win32::open_file(&row.entry.full_path);
+        }
+    }
+
+    pub(crate) fn open_selected_folder(&self) {
+        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+            let _ = azurch_win32::open_containing_folder(&row.entry.full_path);
+        }
+    }
+
+    pub(crate) fn open_selected_terminal(&self) {
+        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+            let _ = azurch_win32::open_in_terminal(&row.entry.full_path);
+        }
+    }
+
+    pub(crate) fn show_selected_properties(&self) {
+        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+            let _ = azurch_win32::show_file_properties(&row.entry.full_path);
+        }
+    }
+
+    pub(crate) fn trash_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+            let path = row.entry.full_path.clone();
+            let name = row.entry.name.clone();
+            let id = row.entry.id;
+            match azurch_win32::move_to_recycle_bin(&path) {
+                Ok(()) => {
+                    if !id.is_none() {
+                        self.engine.index.write().mark_deleted_by_id(id);
+                    } else {
+                        let frn = azurch_core::index::hash_path_frn(&path);
+                        let mut idx_guard = self.engine.index.write();
+                        for v_idx in 0..idx_guard.volumes.len() {
+                            if !idx_guard.volumes[v_idx].is_ntfs {
+                                idx_guard.mark_subtree_deleted(v_idx as u16, frn);
+                            }
+                        }
+                    }
+                    let orig_len = self.settings.pinned_paths.len();
+                    self.settings.pinned_paths.retain(|p| p != &path);
+                    if self.settings.pinned_paths.len() != orig_len {
+                        self.settings.save();
+                    }
+                    self.status_note = format!("Moved {name} to Trash");
+                    self.run_search(false, cx);
+                }
+                Err(err) => {
+                    self.status_note = format!("Trash failed for {name}: {err}");
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    pub(crate) fn copy_selected_path(&mut self, cx: &mut Context<Self>) {
+        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+            cx.write_to_clipboard(ClipboardItem::new_string(row.entry.full_path.clone()));
+            self.status_note = format!("Copied {}", row.entry.name);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn copy_all_visible_paths(&mut self, cx: &mut Context<Self>) {
+        let count = self.results.len().min(500);
+        let joined: String = self
+            .results
+            .iter()
+            .take(500)
+            .map(|r| r.entry.full_path.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !joined.is_empty() {
+            cx.write_to_clipboard(ClipboardItem::new_string(joined));
+            self.status_note = format!("Copied {count} paths");
+            cx.notify();
+        }
+    }
+}

@@ -3,23 +3,29 @@ use gpui_kit::component::theme::{Theme, ThemeMode};
 use gpui_kit::{rgb, rgba, App, Hsla, Window};
 use std::time::{Duration, Instant};
 
-/// Flat, native-density palette with ultra-low-contrast 1px hairlines.
+#[cfg(target_os = "windows")]
+pub const UI_FONT: &str = "Segoe UI Variable";
+#[cfg(not(target_os = "windows"))]
+pub const UI_FONT: &str = "Inter";
+
+#[cfg(target_os = "windows")]
+pub const MONO_FONT: &str = "Cascadia Mono";
+#[cfg(not(target_os = "windows"))]
+pub const MONO_FONT: &str = "JetBrains Mono";
+
+/// Locked 4-surface palette. No hardcoded hex colors are allowed outside this file.
 #[derive(Clone, Copy)]
 pub struct AzurchPalette {
     pub is_dark: bool,
-    pub bg_canvas: Hsla,
-    pub bg_panel: Hsla,
+    pub bg_base: Hsla,
+    pub bg_surface: Hsla,
     pub bg_elevated: Hsla,
-    pub bg_row_hover: Hsla,
-    pub bg_row_selected: Hsla,
-    pub border: Hsla,
-    pub accent: Hsla,
-    pub accent_soft: Hsla,
-    pub status_ok: Hsla,
-    pub status_warn: Hsla,
+    pub border_subtle: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
+    pub accent: Hsla,
+    pub backdrop: Hsla,
 }
 
 impl Default for AzurchPalette {
@@ -33,73 +39,56 @@ impl AzurchPalette {
         match kind {
             ThemeKind::AzureDark => Self {
                 is_dark: true,
-                bg_canvas: rgb(0x0E1014).into(),
-                bg_panel: rgb(0x13161C).into(),
-                bg_elevated: rgb(0x1A1E26).into(),
-                bg_row_hover: rgba(0xFFFFFF0A).into(),
-                bg_row_selected: rgba(0x38BDF81A).into(),
-                border: rgba(0xFFFFFF12).into(), // ~7% white hairline
-                accent: rgb(0x60A5FA).into(),
-                accent_soft: rgba(0x60A5FA1F).into(),
-                status_ok: rgb(0x4ADE80).into(),
-                status_warn: rgb(0xFBBF24).into(),
-                text_primary: rgb(0xE8ECF2).into(),
-                text_secondary: rgba(0xE8ECF2B3).into(), // ~70%
-                text_muted: rgba(0xE8ECF273).into(),     // ~45%
+                bg_base: rgb(0x0B0C0E).into(),
+                bg_surface: rgb(0x121418).into(),
+                bg_elevated: rgb(0x1A1D24).into(),
+                border_subtle: rgb(0x232732).into(),
+                text_primary: rgb(0xEDEDEF).into(),
+                text_secondary: rgb(0x8E95A5).into(),
+                text_muted: rgb(0x555B69).into(),
+                accent: rgb(0x3B82F6).into(),
+                backdrop: rgba(0x000000A6).into(),
             },
             ThemeKind::Obsidian => Self {
                 is_dark: true,
-                bg_canvas: rgb(0x0C0C0E).into(),
-                bg_panel: rgb(0x111114).into(),
+                bg_base: rgb(0x09090B).into(),
+                bg_surface: rgb(0x101013).into(),
                 bg_elevated: rgb(0x18181C).into(),
-                bg_row_hover: rgba(0xFFFFFF0A).into(),
-                bg_row_selected: rgba(0xFFFFFF14).into(),
-                border: rgba(0xFFFFFF12).into(),
-                accent: rgb(0x93C5FD).into(),
-                accent_soft: rgba(0x93C5FD1C).into(),
-                status_ok: rgb(0x4ADE80).into(),
-                status_warn: rgb(0xFBBF24).into(),
-                text_primary: rgb(0xECECEF).into(),
-                text_secondary: rgba(0xECECEFB3).into(),
-                text_muted: rgba(0xECECEF73).into(),
+                border_subtle: rgb(0x242429).into(),
+                text_primary: rgb(0xEDEDEF).into(),
+                text_secondary: rgb(0x90909B).into(),
+                text_muted: rgb(0x5A5A64).into(),
+                accent: rgb(0x3B82F6).into(),
+                backdrop: rgba(0x000000B0).into(),
             },
             ThemeKind::Nord => Self {
                 is_dark: true,
-                bg_canvas: rgb(0x242933).into(),
-                bg_panel: rgb(0x2B303C).into(),
+                bg_base: rgb(0x242933).into(),
+                bg_surface: rgb(0x2B303C).into(),
                 bg_elevated: rgb(0x333947).into(),
-                bg_row_hover: rgba(0xFFFFFF0A).into(),
-                bg_row_selected: rgba(0x88C0D022).into(),
-                border: rgba(0xFFFFFF14).into(),
-                accent: rgb(0x88C0D0).into(),
-                accent_soft: rgba(0x88C0D01F).into(),
-                status_ok: rgb(0xA3BE8C).into(),
-                status_warn: rgb(0xEBCB8B).into(),
+                border_subtle: rgb(0x3F4656).into(),
                 text_primary: rgb(0xECEFF4).into(),
-                text_secondary: rgba(0xECEFF4B3).into(),
-                text_muted: rgba(0xECEFF47A).into(),
+                text_secondary: rgb(0xA8B1C2).into(),
+                text_muted: rgb(0x6E7789).into(),
+                accent: rgb(0x88C0D0).into(),
+                backdrop: rgba(0x00000099).into(),
             },
             ThemeKind::FluentLight => Self {
                 is_dark: false,
-                bg_canvas: rgb(0xF6F7F9).into(),
-                bg_panel: rgb(0xFFFFFF).into(),
-                bg_elevated: rgb(0xEDEFF3).into(),
-                bg_row_hover: rgba(0x0000000A).into(),
-                bg_row_selected: rgba(0x0284C718).into(),
-                border: rgba(0x00000014).into(), // ~8% black hairline
-                accent: rgb(0x0369A1).into(),
-                accent_soft: rgba(0x0369A11A).into(),
-                status_ok: rgb(0x15803D).into(),
-                status_warn: rgb(0xB45309).into(),
+                bg_base: rgb(0xF5F6F8).into(),
+                bg_surface: rgb(0xFFFFFF).into(),
+                bg_elevated: rgb(0xECEEF2).into(),
+                border_subtle: rgb(0xDFE3EA).into(),
                 text_primary: rgb(0x111827).into(),
-                text_secondary: rgba(0x111827B3).into(),
-                text_muted: rgba(0x11182773).into(),
+                text_secondary: rgb(0x5B6475).into(),
+                text_muted: rgb(0x8A93A5).into(),
+                accent: rgb(0x2563EB).into(),
+                backdrop: rgba(0x00000066).into(),
             },
         }
     }
 
-    /// Synchronizes GPUI Kit's internal widget theme (inputs, scrollbars, carets)
-    /// and the native Windows DWM titlebar with the active palette.
+    /// Synchronizes GPUI Kit's internal widget theme and the native Windows DWM titlebar.
     pub fn sync_platform(&self, window: Option<&mut Window>, cx: &mut App) {
         let mode = if self.is_dark {
             ThemeMode::Dark
@@ -108,23 +97,15 @@ impl AzurchPalette {
         };
         Theme::change(mode, window, cx);
         let t = Theme::global_mut(cx);
-        t.background = self.bg_canvas;
+        t.background = self.bg_surface;
         t.foreground = self.text_primary;
         t.muted_foreground = self.text_muted;
-        t.border = self.border;
-        t.input = self.border;
-        t.ring = self.border;
+        t.border = self.border_subtle;
+        t.input = self.border_subtle;
+        t.ring = self.accent;
         t.caret = self.text_primary;
-        t.scrollbar_thumb = if self.is_dark {
-            rgba(0xFFFFFF24).into()
-        } else {
-            rgba(0x00000024).into()
-        };
-        t.scrollbar_thumb_hover = if self.is_dark {
-            rgba(0xFFFFFF40).into()
-        } else {
-            rgba(0x00000040).into()
-        };
+        t.scrollbar_thumb = self.border_subtle;
+        t.scrollbar_thumb_hover = self.text_muted;
         azurch_win32::set_window_dark_mode(self.is_dark);
     }
 }
@@ -206,4 +187,67 @@ pub fn format_timestamp(secs: i64) -> String {
                 .to_string()
         })
         .unwrap_or_else(|| "—".to_string())
+}
+
+/// Middle-truncates a path on segment boundaries so the root prefix and trailing
+/// parent/filename always stay readable (e.g. `C:\Users\...\azurch\src\main.rs`).
+pub fn middle_truncate_path(path: &str, max_chars: usize) -> String {
+    let total_chars = path.chars().count();
+    if total_chars <= max_chars || max_chars < 12 {
+        return path.to_string();
+    }
+    let sep = if path.contains('\\') { '\\' } else { '/' };
+    let parts: Vec<&str> = path.split(sep).collect();
+    if parts.len() >= 4 {
+        let head = if parts[0].is_empty() {
+            format!("{sep}{}", parts[1])
+        } else {
+            format!("{}{sep}{}", parts[0], parts[1])
+        };
+        let mut tail_parts: Vec<&str> = vec![parts[parts.len() - 1]];
+        let mut used = head.chars().count() + 5 + parts[parts.len() - 1].chars().count();
+        for part in parts[2..parts.len() - 1].iter().rev() {
+            let add = part.chars().count() + 1;
+            if used + add > max_chars {
+                break;
+            }
+            tail_parts.push(part);
+            used += add;
+        }
+        tail_parts.reverse();
+        let candidate = format!("{head}{sep}...{sep}{}", tail_parts.join(&sep.to_string()));
+        if candidate.chars().count() <= max_chars {
+            return candidate;
+        }
+    }
+    let chars: Vec<char> = path.chars().collect();
+    let keep_head = (max_chars - 3) / 3;
+    let keep_tail = max_chars - 3 - keep_head;
+    let mut out = String::with_capacity(max_chars + 4);
+    out.extend(&chars[..keep_head]);
+    out.push_str("...");
+    out.extend(&chars[total_chars - keep_tail..]);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::middle_truncate_path;
+
+    #[test]
+    fn middle_truncate_preserves_windows_and_unix_ends() {
+        let win = r"C:\Users\trixx\Documents\projects\rust\azurch\src\main.rs";
+        let t_win = middle_truncate_path(win, 36);
+        assert!(t_win.starts_with(r"C:\Users\...\"));
+        assert!(t_win.ends_with(r"src\main.rs"));
+        assert!(t_win.chars().count() <= 36);
+
+        let unix = "/home/trixx/workspace/deep/nested/azurch/src/main.rs";
+        let t_unix = middle_truncate_path(unix, 34);
+        assert!(t_unix.starts_with("/home/.../"));
+        assert!(t_unix.ends_with("src/main.rs"));
+        assert!(t_unix.chars().count() <= 34);
+
+        assert_eq!(middle_truncate_path("short/path.rs", 32), "short/path.rs");
+    }
 }
