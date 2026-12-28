@@ -1,0 +1,22 @@
+[package]
+name = "azurch-ui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "azurch"
+path = "src/main.rs"
+
+[dependencies]
+azurch-core = { path = "../azurch-core" }
+azurch-win32 = { path = "../azurch-win32" }
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+dirs.workspace = true
+gpui-kit.workspace = true

@@ -1,0 +1,234 @@
+pub mod content_search;
+pub mod index;
+pub mod ntfs;
+pub mod query;
+pub mod scanner;
+pub mod snapshot;
+
+use crossbeam_channel::{unbounded, Receiver, Sender};
+use index::{FileIndex, ResolvedEntry};
+use notify::RecommendedWatcher;
+use parking_lot::RwLock;
+use query::{execute_query, FilterPreset, ParsedQuery, SearchResponse};
+use scanner::{scan_directory_tree, start_notify_watcher, IndexEvent};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use tracing::info;
+#[cfg(windows)]
+use tracing::warn;
+
+/// High-level Azurch search & indexing engine.
+pub struct AzurchEngine {
+    pub index: Arc<RwLock<FileIndex>>,
+    pub event_rx: Receiver<IndexEvent>,
+    event_tx: Sender<IndexEvent>,
+    stop_flag: Arc<AtomicBool>,
+    watchers: parking_lot::Mutex<Vec<RecommendedWatcher>>,
+}
+
+impl AzurchEngine {
+    pub fn new() -> Self {
+        let (event_tx, event_rx) = unbounded();
+        Self {
+            index: Arc::new(RwLock::new(FileIndex::with_capacity(131_072))),
+            event_rx,
+            event_tx,
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            watchers: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Starts indexing in the background.
+    /// On Windows, tries raw NTFS MFT + USN Journal first, falling back to `jwalk` + `notify`
+    /// for non-NTFS volumes or when running without Administrator privileges.
+    /// On Linux/macOS, indexes the user's home directory (or provided roots).
+    pub fn start_indexing(&self, custom_roots: Vec<PathBuf>) {
+        let index = Arc::clone(&self.index);
+        let tx = self.event_tx.clone();
+        #[cfg_attr(not(windows), allow(unused_variables))]
+        let stop = Arc::clone(&self.stop_flag);
+        let watchers_arc = std::ptr::addr_of!(self.watchers) as usize;
+        let _ = watchers_arc; // Keep watchers on self when started synchronously or via channel
+
+        std::thread::Builder::new()
+            .name("azurch-indexer".to_string())
+            .spawn(move || {
+                // 1. Try loading snapshot for instant cold-start results
+                let snap_path = snapshot::default_snapshot_path();
+                if let Ok(loaded) = snapshot::load_snapshot(&snap_path) {
+                    let count = loaded.active_count;
+                    *index.write() = loaded;
+                    info!("Loaded snapshot ({} entries) from {}", count, snap_path.display());
+                    let _ = tx.send(IndexEvent::LiveChange);
+                }
+
+                #[cfg(windows)]
+                {
+                    if custom_roots.is_empty() {
+                        let ntfs_vols = ntfs::discover_ntfs_volumes();
+                        if !ntfs_vols.is_empty() {
+                            // Reset index before fresh MFT sweep
+                            *index.write() = FileIndex::with_capacity(262_144);
+                            for vol in ntfs_vols {
+                                match ntfs::index_ntfs_volume(&index, &vol, Some(&tx)) {
+                                    Ok((v_idx, j_id, next_usn, _count)) => {
+                                        ntfs::spawn_usn_watcher(
+                                            Arc::clone(&index),
+                                            vol,
+                                            v_idx,
+                                            j_id,
+                                            next_usn,
+                                            Arc::clone(&stop),
+                                            Some(tx.clone()),
+                                        );
+                                    }
+                                    Err(e) => {
+                                        warn!(
+                                            "NTFS MFT failed for {} ({}), falling back to directory scan",
+                                            vol.root_path, e
+                                        );
+                                        let root_pb = PathBuf::from(&vol.root_path);
+                                        let _ = scan_directory_tree(
+                                            &index,
+                                            &root_pb,
+                                            &vol.label,
+                                            Some(&tx),
+                                        );
+                                    }
+                                }
+                            }
+                            let _ = snapshot::save_snapshot(&index.read(), &snap_path);
+                            return;
+                        }
+                    }
+                }
+
+                let roots = if custom_roots.is_empty() {
+                    default_fallback_roots()
+                } else {
+                    custom_roots
+                };
+
+                *index.write() = FileIndex::with_capacity(65_536);
+                for root in roots {
+                    let label = root
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| root.to_string_lossy().into_owned());
+                    if let Ok((vol_idx, _)) = scan_directory_tree(&index, &root, &label, Some(&tx)) {
+                        if let Ok(w) = start_notify_watcher(
+                            Arc::clone(&index),
+                            vol_idx,
+                            root.clone(),
+                            Some(tx.clone()),
+                        ) {
+                            // Leak watcher into detached thread lifetime so it stays alive
+                            std::mem::forget(w);
+                        }
+                    }
+                }
+                let _ = snapshot::save_snapshot(&index.read(), &snap_path);
+            })
+            .ok();
+    }
+
+    pub fn search(
+        &self,
+        raw_query: &str,
+        preset: FilterPreset,
+        case_sensitive: bool,
+        limit: usize,
+    ) -> SearchResponse {
+        let parsed = ParsedQuery::parse(raw_query, preset, case_sensitive);
+        let guard = self.index.read();
+        execute_query(&guard, &parsed, limit)
+    }
+
+    pub fn resolve_hits(&self, response: &SearchResponse) -> Vec<ResolvedEntry> {
+        let guard = self.index.read();
+        response
+            .hits
+            .iter()
+            .filter_map(|h| guard.resolve(h.id))
+            .collect()
+    }
+
+    pub fn stats(&self) -> (usize, usize, Vec<index::VolumeInfo>) {
+        let guard = self.index.read();
+        (
+            guard.active_count,
+            guard.estimated_memory_bytes(),
+            guard.volumes.clone(),
+        )
+    }
+}
+
+impl Default for AzurchEngine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for AzurchEngine {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+    }
+}
+
+fn default_fallback_roots() -> Vec<PathBuf> {
+    if let Some(home) = dirs::home_dir() {
+        vec![home]
+    } else {
+        vec![PathBuf::from(".")]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::content_search::search_file_contents;
+    use crate::index::{EntryFlags, FileId};
+
+    #[test]
+    fn index_query_and_content_search() {
+        let mut idx = FileIndex::with_capacity(16);
+        let v = idx.add_volume("/workspace".into(), "ws".into(), false);
+        let src_id = idx.upsert(v, 1, FileId::NONE, "src", 0, 1000, EntryFlags::DIR);
+        let main_id = idx.upsert(v, 2, src_id, "main.rs", 2048, 2000, 0);
+        let _readme_id = idx.upsert(v, 3, FileId::NONE, "README.md", 512, 2000, 0);
+        let _big_id = idx.upsert(v, 4, FileId::NONE, "video.mp4", 20 * 1024 * 1024, 2000, 0);
+
+        assert_eq!(idx.resolve_path(main_id), "/workspace/src/main.rs");
+
+        // Extension + path filter
+        let q = ParsedQuery::parse("ext:rs path:src", FilterPreset::All, false);
+        let res = execute_query(&idx, &q, 100);
+        assert_eq!(res.total_matched, 1);
+        assert_eq!(res.hits[0].id, main_id);
+
+        // Size filter
+        let q_big = ParsedQuery::parse("size:>10mb", FilterPreset::All, false);
+        let res_big = execute_query(&idx, &q_big, 100);
+        assert_eq!(res_big.total_matched, 1);
+
+        // OR + NOT filter
+        let q_or = ParsedQuery::parse("ext:rs | ext:md !README", FilterPreset::All, false);
+        let res_or = execute_query(&idx, &q_or, 100);
+        assert_eq!(res_or.total_matched, 1);
+        assert_eq!(res_or.hits[0].id, main_id);
+
+        // Content search on a temp file
+        let tmp = std::env::temp_dir().join("azurch_test_content.rs");
+        std::fs::write(&tmp, "fn main() {\n    println!(\"Hello Azurch!\");\n}\n").unwrap();
+        let cres = search_file_contents(
+            &[(main_id, tmp.to_string_lossy().into_owned(), 48)],
+            "azurch",
+            10,
+            5,
+        );
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(cres.matches.len(), 1);
+        assert_eq!(cres.matches[0].line_number, 2);
+    }
+}

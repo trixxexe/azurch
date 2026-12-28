@@ -1,0 +1,538 @@
+use crate::index::{FileEntry, FileId, FileIndex};
+use chrono::Utc;
+use memchr::memmem;
+use rayon::prelude::*;
+use regex::Regex;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FilterPreset {
+    All,
+    Files,
+    Folders,
+    Code,
+    Docs,
+    Media,
+    Archives,
+}
+
+#[derive(Debug, Clone)]
+pub enum Term {
+    Substring {
+        raw: String,
+        lower: String,
+    },
+    Exact {
+        raw: String,
+    },
+    Regex(Regex),
+    Extension(Vec<String>),
+    SizeRange {
+        min: Option<u64>,
+        max: Option<u64>,
+    },
+    ModifiedAfter(i64),
+    ModifiedBefore(i64),
+    PathContains(String),
+    OnlyFiles,
+    OnlyFolders,
+    OnlyEmpty,
+}
+
+#[derive(Debug, Clone)]
+pub struct QueryClause {
+    pub negated: bool,
+    pub term: Term,
+}
+
+#[derive(Debug, Clone)]
+pub struct ParsedQuery {
+    /// OR-of-ANDs: each inner `Vec<QueryClause>` is an AND group; groups are ORed.
+    pub or_groups: Vec<Vec<QueryClause>>,
+    /// Extracted `content:` or `c:` search term if present.
+    pub content_query: Option<String>,
+    pub case_sensitive: bool,
+    pub preset: FilterPreset,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchHit {
+    pub id: FileId,
+    pub score: i32,
+    pub match_ranges: Vec<(usize, usize)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct SearchResponse {
+    pub hits: Vec<SearchHit>,
+    pub total_matched: usize,
+    pub elapsed_us: u64,
+    pub content_query: Option<String>,
+}
+
+impl ParsedQuery {
+    pub fn parse(input: &str, preset: FilterPreset, case_sensitive: bool) -> Self {
+        let mut content_query: Option<String> = None;
+        let mut or_groups: Vec<Vec<QueryClause>> = Vec::new();
+        let mut current_and: Vec<QueryClause> = Vec::new();
+
+        let tokens = tokenize(input);
+        for tok in tokens {
+            if tok == "|" || tok.eq_ignore_ascii_case("OR") {
+                if !current_and.is_empty() {
+                    or_groups.push(std::mem::take(&mut current_and));
+                }
+                continue;
+            }
+
+            let (negated, body) = if let Some(rest) = tok.strip_prefix('!') {
+                if rest.is_empty() {
+                    continue;
+                }
+                (true, rest)
+            } else {
+                (false, tok.as_str())
+            };
+
+            if let Some(cq) = body
+                .strip_prefix("content:")
+                .or_else(|| body.strip_prefix("c:"))
+            {
+                let clean = cq.trim_matches('"').to_string();
+                if !clean.is_empty() {
+                    content_query = Some(clean);
+                }
+                continue;
+            }
+
+            if let Some(term) = parse_term(body) {
+                current_and.push(QueryClause { negated, term });
+            }
+        }
+
+        if !current_and.is_empty() {
+            or_groups.push(current_and);
+        }
+
+        Self {
+            or_groups,
+            content_query,
+            case_sensitive,
+            preset,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.or_groups.is_empty()
+            && self.content_query.is_none()
+            && self.preset == FilterPreset::All
+    }
+}
+
+fn tokenize(input: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut buf = String::new();
+    let mut in_quotes = false;
+
+    for ch in input.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                buf.push(ch);
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if !buf.is_empty() {
+                    tokens.push(std::mem::take(&mut buf));
+                }
+            }
+            '|' if !in_quotes => {
+                if !buf.is_empty() {
+                    tokens.push(std::mem::take(&mut buf));
+                }
+                tokens.push("|".to_string());
+            }
+            _ => buf.push(ch),
+        }
+    }
+    if !buf.is_empty() {
+        tokens.push(buf);
+    }
+    tokens
+}
+
+fn parse_term(body: &str) -> Option<Term> {
+    if body.eq_ignore_ascii_case("file:") {
+        return Some(Term::OnlyFiles);
+    }
+    if body.eq_ignore_ascii_case("folder:") || body.eq_ignore_ascii_case("dir:") {
+        return Some(Term::OnlyFolders);
+    }
+    if body.eq_ignore_ascii_case("empty:") {
+        return Some(Term::OnlyEmpty);
+    }
+
+    if let Some(exts) = body.strip_prefix("ext:") {
+        let list: Vec<String> = exts
+            .split([';', ','])
+            .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !list.is_empty() {
+            return Some(Term::Extension(list));
+        }
+    }
+
+    if let Some(p) = body
+        .strip_prefix("path:")
+        .or_else(|| body.strip_prefix("parent:"))
+    {
+        let clean = p.trim_matches('"').to_ascii_lowercase();
+        if !clean.is_empty() {
+            return Some(Term::PathContains(clean));
+        }
+    }
+
+    if let Some(sz) = body.strip_prefix("size:") {
+        if let Some((min, max)) = parse_size_filter(sz) {
+            return Some(Term::SizeRange { min, max });
+        }
+    }
+
+    if let Some(dm) = body.strip_prefix("dm:") {
+        let now = Utc::now().timestamp();
+        let dm_low = dm.to_ascii_lowercase();
+        if dm_low == "today" {
+            return Some(Term::ModifiedAfter(now - 86_400));
+        } else if dm_low == "yesterday" {
+            return Some(Term::ModifiedAfter(now - 2 * 86_400));
+        } else if let Some(days_str) = dm_low.strip_suffix('d') {
+            if let Ok(days) = days_str.parse::<i64>() {
+                return Some(Term::ModifiedAfter(now - days * 86_400));
+            }
+        } else if let Some(hours_str) = dm_low.strip_suffix('h') {
+            if let Ok(hours) = hours_str.parse::<i64>() {
+                return Some(Term::ModifiedAfter(now - hours * 3_600));
+            }
+        }
+    }
+
+    if body.len() >= 2 && body.starts_with('/') && body.ends_with('/') {
+        let pat = &body[1..body.len() - 1];
+        if let Ok(re) = Regex::new(&format!("(?i){pat}")) {
+            return Some(Term::Regex(re));
+        }
+    }
+
+    if body.len() >= 2 && body.starts_with('"') && body.ends_with('"') {
+        let inner = body[1..body.len() - 1].to_string();
+        if !inner.is_empty() {
+            return Some(Term::Exact { raw: inner });
+        }
+    }
+
+    Some(Term::Substring {
+        raw: body.to_string(),
+        lower: body.to_ascii_lowercase(),
+    })
+}
+
+fn parse_size_filter(s: &str) -> Option<(Option<u64>, Option<u64>)> {
+    let s = s.trim();
+    if let Some((a, b)) = s.split_once("..") {
+        let min = if a.is_empty() { None } else { parse_bytes(a) };
+        let max = if b.is_empty() { None } else { parse_bytes(b) };
+        return Some((min, max));
+    }
+    if let Some(rest) = s.strip_prefix(">=") {
+        return Some((parse_bytes(rest), None));
+    }
+    if let Some(rest) = s.strip_prefix('>') {
+        return Some((parse_bytes(rest).map(|v| v.saturating_add(1)), None));
+    }
+    if let Some(rest) = s.strip_prefix("<=") {
+        return Some((None, parse_bytes(rest)));
+    }
+    if let Some(rest) = s.strip_prefix('<') {
+        return Some((None, parse_bytes(rest).map(|v| v.saturating_sub(1))));
+    }
+    parse_bytes(s).map(|v| (Some(v), Some(v)))
+}
+
+fn parse_bytes(s: &str) -> Option<u64> {
+    let s = s.trim().to_ascii_lowercase();
+    let (num_str, mult) = if let Some(n) = s.strip_suffix("gb") {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("mb") {
+        (n, 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("kb") {
+        (n, 1024)
+    } else if let Some(n) = s.strip_suffix('b') {
+        (n, 1)
+    } else {
+        (s.as_str(), 1)
+    };
+    num_str.trim().parse::<u64>().ok().map(|n| n * mult)
+}
+
+#[inline]
+fn matches_preset(preset: FilterPreset, entry: &FileEntry, ext: &str) -> bool {
+    match preset {
+        FilterPreset::All => true,
+        FilterPreset::Files => !entry.flags.is_dir(),
+        FilterPreset::Folders => entry.flags.is_dir(),
+        FilterPreset::Code => {
+            !entry.flags.is_dir()
+                && matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "rs" | "ts"
+                        | "tsx"
+                        | "js"
+                        | "jsx"
+                        | "py"
+                        | "go"
+                        | "c"
+                        | "cpp"
+                        | "h"
+                        | "hpp"
+                        | "cs"
+                        | "java"
+                        | "kt"
+                        | "swift"
+                        | "zig"
+                        | "toml"
+                        | "yaml"
+                        | "yml"
+                        | "json"
+                        | "sql"
+                        | "sh"
+                        | "ps1"
+                        | "html"
+                        | "css"
+                )
+        }
+        FilterPreset::Docs => {
+            !entry.flags.is_dir()
+                && matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "md" | "txt" | "pdf" | "doc" | "docx" | "rtf" | "odt" | "csv" | "xlsx" | "pptx"
+                )
+        }
+        FilterPreset::Media => {
+            !entry.flags.is_dir()
+                && matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "gif"
+                        | "webp"
+                        | "svg"
+                        | "mp4"
+                        | "mkv"
+                        | "mov"
+                        | "avi"
+                        | "mp3"
+                        | "wav"
+                        | "flac"
+                        | "ogg"
+                )
+        }
+        FilterPreset::Archives => {
+            !entry.flags.is_dir()
+                && matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" | "iso"
+                )
+        }
+    }
+}
+
+/// Evaluates `query` against `index`, returning up to `limit` top-scored results.
+pub fn execute_query(index: &FileIndex, query: &ParsedQuery, limit: usize) -> SearchResponse {
+    let start = Instant::now();
+    let entries = &index.entries;
+
+    if query.or_groups.is_empty() && query.preset == FilterPreset::All {
+        let mut hits = Vec::with_capacity(limit.min(entries.len()));
+        for (idx, entry) in entries.iter().enumerate() {
+            if entry.flags.is_deleted() {
+                continue;
+            }
+            hits.push(SearchHit {
+                id: FileId(idx as u32),
+                score: 0,
+                match_ranges: Vec::new(),
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        return SearchResponse {
+            total_matched: index.active_count,
+            hits,
+            elapsed_us: start.elapsed().as_micros() as u64,
+            content_query: query.content_query.clone(),
+        };
+    }
+
+    let eval_entry = |(idx, entry): (usize, &FileEntry)| -> Option<SearchHit> {
+        if entry.flags.is_deleted() {
+            return None;
+        }
+        let ext = index.entry_ext(entry);
+        if !matches_preset(query.preset, entry, ext) {
+            return None;
+        }
+        if query.or_groups.is_empty() {
+            return Some(SearchHit {
+                id: FileId(idx as u32),
+                score: 10,
+                match_ranges: Vec::new(),
+            });
+        }
+
+        let name = index.entry_name(entry);
+        let mut best_score = i32::MIN;
+        let mut best_ranges = Vec::new();
+        let mut matched_any_or = false;
+
+        for and_group in &query.or_groups {
+            let mut group_ok = true;
+            let mut group_score = 0i32;
+            let mut group_ranges = Vec::new();
+
+            for clause in and_group {
+                let (m, s, range) = eval_term(
+                    index,
+                    FileId(idx as u32),
+                    entry,
+                    name,
+                    ext,
+                    &clause.term,
+                    query.case_sensitive,
+                );
+                let passed = if clause.negated { !m } else { m };
+                if !passed {
+                    group_ok = false;
+                    break;
+                }
+                if !clause.negated {
+                    group_score += s;
+                    if let Some(r) = range {
+                        group_ranges.push(r);
+                    }
+                }
+            }
+
+            if group_ok {
+                matched_any_or = true;
+                if group_score > best_score {
+                    best_score = group_score;
+                    best_ranges = group_ranges;
+                }
+            }
+        }
+
+        if matched_any_or {
+            // Slight boost for exact/prefix matches and shorter names
+            let len_penalty = (name.len() as i32).min(60);
+            Some(SearchHit {
+                id: FileId(idx as u32),
+                score: best_score - len_penalty / 4,
+                match_ranges: best_ranges,
+            })
+        } else {
+            None
+        }
+    };
+
+    let mut all_hits: Vec<SearchHit> = if entries.len() > 8_192 {
+        entries.par_iter().enumerate().filter_map(eval_entry).collect()
+    } else {
+        entries.iter().enumerate().filter_map(eval_entry).collect()
+    };
+
+    let total_matched = all_hits.len();
+    if all_hits.len() > limit {
+        all_hits.select_nth_unstable_by(limit, |a, b| b.score.cmp(&a.score));
+        all_hits.truncate(limit);
+    }
+    all_hits.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+
+    SearchResponse {
+        hits: all_hits,
+        total_matched,
+        elapsed_us: start.elapsed().as_micros() as u64,
+        content_query: query.content_query.clone(),
+    }
+}
+
+fn eval_term(
+    index: &FileIndex,
+    id: FileId,
+    entry: &FileEntry,
+    name: &str,
+    ext: &str,
+    term: &Term,
+    case_sensitive: bool,
+) -> (bool, i32, Option<(usize, usize)>) {
+    match term {
+        Term::Substring { raw, lower } => {
+            if case_sensitive {
+                if let Some(pos) = memmem::find(name.as_bytes(), raw.as_bytes()) {
+                    let bonus = if pos == 0 { 100 } else { 40 };
+                    return (true, bonus, Some((pos, pos + raw.len())));
+                }
+                (false, 0, None)
+            } else {
+                let name_low = name.to_ascii_lowercase();
+                if let Some(pos) = memmem::find(name_low.as_bytes(), lower.as_bytes()) {
+                    let bonus = if name_low == *lower {
+                        200
+                    } else if pos == 0 {
+                        100
+                    } else {
+                        40
+                    };
+                    return (true, bonus, Some((pos, pos + lower.len())));
+                }
+                (false, 0, None)
+            }
+        }
+        Term::Exact { raw } => {
+            if let Some(pos) = memmem::find(name.as_bytes(), raw.as_bytes()) {
+                (true, 150, Some((pos, pos + raw.len())))
+            } else {
+                (false, 0, None)
+            }
+        }
+        Term::Regex(re) => {
+            if let Some(m) = re.find(name) {
+                (true, 80, Some((m.start(), m.end())))
+            } else {
+                (false, 0, None)
+            }
+        }
+        Term::Extension(exts) => {
+            let ext_low = ext.to_ascii_lowercase();
+            let ok = exts.iter().any(|e| *e == ext_low);
+            (ok, if ok { 30 } else { 0 }, None)
+        }
+        Term::SizeRange { min, max } => {
+            if entry.flags.is_dir() {
+                return (false, 0, None);
+            }
+            let ok = min.map_or(true, |m| entry.size >= m) && max.map_or(true, |m| entry.size <= m);
+            (ok, 20, None)
+        }
+        Term::ModifiedAfter(ts) => (entry.modified_secs >= *ts, 20, None),
+        Term::ModifiedBefore(ts) => (entry.modified_secs <= *ts, 20, None),
+        Term::PathContains(needle) => {
+            let path = index.resolve_path(id).to_ascii_lowercase();
+            (path.contains(needle.as_str()), 30, None)
+        }
+        Term::OnlyFiles => (!entry.flags.is_dir(), 10, None),
+        Term::OnlyFolders => (entry.flags.is_dir(), 10, None),
+        Term::OnlyEmpty => (!entry.flags.is_dir() && entry.size == 0, 10, None),
+    }
+}

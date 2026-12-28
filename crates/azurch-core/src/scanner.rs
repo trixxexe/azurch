@@ -1,0 +1,198 @@
+use crate::index::{hash_path_frn, EntryFlags, FileId, FileIndex};
+use anyhow::Result;
+use crossbeam_channel::Sender;
+use jwalk::WalkDir;
+use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use parking_lot::RwLock;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::UNIX_EPOCH;
+use tracing::{debug, info, warn};
+
+#[derive(Debug, Clone)]
+pub enum IndexEvent {
+    ScanStarted { root: String },
+    ScanProgress { root: String, count: usize },
+    ScanFinished { root: String, count: usize, elapsed_ms: u64, is_ntfs: bool },
+    LiveChange,
+    Error(String),
+}
+
+/// Scans a directory tree in parallel using `jwalk` and populates `FileIndex`.
+/// Used on Linux/macOS, non-NTFS volumes, or when running without Administrator privileges on Windows.
+pub fn scan_directory_tree(
+    index: &Arc<RwLock<FileIndex>>,
+    root: &Path,
+    label: &str,
+    events: Option<&Sender<IndexEvent>>,
+) -> Result<(u16, usize)> {
+    let start = std::time::Instant::now();
+    let root_str = root.to_string_lossy().into_owned();
+    if let Some(tx) = events {
+        let _ = tx.send(IndexEvent::ScanStarted {
+            root: root_str.clone(),
+        });
+    }
+
+    let volume_idx = {
+        let mut idx = index.write();
+        idx.add_volume(root_str.clone(), label.to_string(), false)
+    };
+
+    let mut path_to_id: HashMap<PathBuf, FileId> = HashMap::with_capacity(16_384);
+    let mut batch: Vec<(PathBuf, PathBuf, String, u64, i64, u8)> = Vec::with_capacity(4096);
+    let mut total = 0usize;
+
+    let flush_batch = |batch: &mut Vec<(PathBuf, PathBuf, String, u64, i64, u8)>,
+                       path_to_id: &mut HashMap<PathBuf, FileId>| {
+        if batch.is_empty() {
+            return;
+        }
+        let mut idx = index.write();
+        for (full_path, parent_path, name, size, mtime, flags) in batch.drain(..) {
+            let parent_id = path_to_id.get(&parent_path).copied().unwrap_or(FileId::NONE);
+            let frn = hash_path_frn(&full_path.to_string_lossy());
+            let id = idx.upsert(volume_idx, frn, parent_id, &name, size, mtime, flags);
+            if (flags & EntryFlags::DIR) != 0 {
+                path_to_id.insert(full_path, id);
+            }
+        }
+    };
+
+    for entry_res in WalkDir::new(root).skip_hidden(false).follow_links(false) {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        let path = entry.path();
+        if path == root {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let parent_path = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let is_dir = entry.file_type().is_dir();
+
+        let (size, mtime) = match entry.metadata() {
+            Ok(meta) => {
+                let s = if is_dir { 0 } else { meta.len() };
+                let t = meta
+                    .modified()
+                    .ok()
+                    .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                (s, t)
+            }
+            Err(_) => (0, 0),
+        };
+
+        let mut flags = 0u8;
+        if is_dir {
+            flags |= EntryFlags::DIR;
+        }
+        if name.starts_with('.') {
+            flags |= EntryFlags::HIDDEN;
+        }
+
+        batch.push((path, parent_path, name, size, mtime, flags));
+        total += 1;
+
+        if batch.len() >= 4096 {
+            flush_batch(&mut batch, &mut path_to_id);
+            if let Some(tx) = events {
+                let _ = tx.send(IndexEvent::ScanProgress {
+                    root: root_str.clone(),
+                    count: total,
+                });
+            }
+        }
+    }
+
+    flush_batch(&mut batch, &mut path_to_id);
+
+    let elapsed_ms = start.elapsed().as_millis() as u64;
+    info!("Scanned {} ({} items) in {}ms", root_str, total, elapsed_ms);
+    if let Some(tx) = events {
+        let _ = tx.send(IndexEvent::ScanFinished {
+            root: root_str,
+            count: total,
+            elapsed_ms,
+            is_ntfs: false,
+        });
+    }
+
+    Ok((volume_idx, total))
+}
+
+/// Starts a lightweight filesystem watcher (`notify`) for non-NTFS / cross-platform live updates.
+pub fn start_notify_watcher(
+    index: Arc<RwLock<FileIndex>>,
+    volume_idx: u16,
+    root: PathBuf,
+    events: Option<Sender<IndexEvent>>,
+) -> Result<RecommendedWatcher> {
+    let root_clone = root.clone();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
+        let Ok(event) = res else {
+            return;
+        };
+        let mut idx = index.write();
+        let mut changed = false;
+
+        match event.kind {
+            EventKind::Create(_) | EventKind::Modify(_) => {
+                for path in &event.paths {
+                    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                        let meta = std::fs::metadata(path).ok();
+                        let is_dir = meta.as_ref().map_or(false, |m| m.is_dir());
+                        let size = meta.as_ref().map_or(0, |m| if is_dir { 0 } else { m.len() });
+                        let mtime = meta
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let parent_id = path
+                            .parent()
+                            .and_then(|p| {
+                                if p == root_clone {
+                                    Some(FileId::NONE)
+                                } else {
+                                    let p_frn = hash_path_frn(&p.to_string_lossy());
+                                    idx.frn_map.get(&(volume_idx, p_frn)).copied()
+                                }
+                            })
+                            .unwrap_or(FileId::NONE);
+                        let frn = hash_path_frn(&path.to_string_lossy());
+                        let flags = if is_dir { EntryFlags::DIR } else { 0 };
+                        idx.upsert(volume_idx, frn, parent_id, name, size, mtime, flags);
+                        changed = true;
+                    }
+                }
+            }
+            EventKind::Remove(_) => {
+                for path in &event.paths {
+                    let frn = hash_path_frn(&path.to_string_lossy());
+                    if idx.mark_deleted(volume_idx, frn) {
+                        changed = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if changed {
+            debug!("Live FS change applied to index");
+            if let Some(ref tx) = events {
+                let _ = tx.send(IndexEvent::LiveChange);
+            }
+        }
+    })?;
+
+    if let Err(e) = watcher.watch(&root, RecursiveMode::Recursive) {
+        warn!("Could not watch {}: {}", root.display(), e);
+    }
+    Ok(watcher)
+}
