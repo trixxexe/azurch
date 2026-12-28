@@ -116,12 +116,29 @@ impl AzurchSettings {
     }
 
     pub fn save(&self) {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
+
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, json);
+        let Ok(json) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!("settings.json.{}.{seq}.tmp", std::process::id()));
+        let write_ok = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(json.as_bytes())?;
+            f.sync_all()
+        });
+        if write_ok.is_ok() {
+            if std::fs::rename(&tmp, &path).is_err() {
+                let _ = std::fs::remove_file(&tmp);
+            }
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 
@@ -153,7 +170,21 @@ impl AzurchSettings {
         let entry = self.frecency.entry(path.to_string()).or_insert(0);
         *entry = entry.saturating_add(1);
         if self.frecency.len() > 2000 {
-            self.frecency.retain(|_, v| *v > 1);
+            self.frecency.retain(|k, v| *v > 1 || k == path);
+            if self.frecency.len() > 2000 {
+                // If still over budget, drop lowest-count entries other than the just-bumped path.
+                let mut pairs: Vec<(String, u32)> = self
+                    .frecency
+                    .iter()
+                    .filter(|(k, _)| k.as_str() != path)
+                    .map(|(k, &v)| (k.clone(), v))
+                    .collect();
+                pairs.sort_by_key(|(_, v)| *v);
+                let to_drop = self.frecency.len().saturating_sub(2000);
+                for (k, _) in pairs.into_iter().take(to_drop) {
+                    self.frecency.remove(&k);
+                }
+            }
         }
     }
 }

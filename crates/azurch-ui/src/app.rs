@@ -103,6 +103,8 @@ pub struct AzurchApp {
     content_elapsed_ms: u64,
     content_searching: bool,
     content_search_gen: u64,
+    preview_gen: u64,
+    pinned_gen: u64,
     selected_idx: Option<usize>,
     preview_text: Option<String>,
     preview_sha256: Option<String>,
@@ -188,6 +190,8 @@ impl AzurchApp {
             content_elapsed_ms: 0,
             content_searching: false,
             content_search_gen: 0,
+            preview_gen: 0,
+            pinned_gen: 0,
             selected_idx: None,
             preview_text: None,
             preview_sha256: None,
@@ -272,8 +276,24 @@ impl AzurchApp {
             return;
         }
         self.tabs.remove(idx);
+        if idx < self.active_tab {
+            self.active_tab -= 1;
+        }
         let next = self.active_tab.min(self.tabs.len() - 1);
         self.switch_tab(next, window, cx);
+    }
+
+    fn rebuild_index_now(&mut self, cx: &mut Context<Self>) {
+        let custom_roots: Vec<PathBuf> = self
+            .settings
+            .custom_roots
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        self.indexing_active = true;
+        self.status_note = "Rebuilding index...".to_string();
+        self.engine.rebuild_index(custom_roots);
+        cx.notify();
     }
 
     fn spawn_event_poller(&self, window: &Window, cx: &mut Context<Self>) {
@@ -538,58 +558,102 @@ impl AzurchApp {
     }
 
     fn load_pinned_results(&mut self, reset_selection: bool, cx: &mut Context<Self>) {
-        let mut rows = Vec::new();
-        for p_str in &self.settings.pinned_paths {
-            let p = PathBuf::from(p_str);
-            let meta = std::fs::metadata(&p).ok();
-            let is_dir = meta.as_ref().map_or(false, |m| m.is_dir());
-            let size = meta.as_ref().map_or(0, |m| if is_dir { 0 } else { m.len() });
-            let modified_secs = meta
-                .and_then(|m| m.modified().ok())
-                .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| p_str.clone());
-            let parent_path = p
-                .parent()
-                .map(|pr| pr.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let extension = if is_dir {
-                String::new()
-            } else {
-                p.extension()
-                    .map(|e| e.to_string_lossy().into_owned())
-                    .unwrap_or_default()
-            };
-            rows.push(ResultRow {
-                entry: ResolvedEntry {
-                    id: FileId::NONE,
-                    name,
-                    full_path: p_str.clone(),
-                    parent_path,
-                    extension,
-                    size,
-                    modified_secs,
-                    is_dir,
-                    is_hidden: false,
-                    volume_idx: 0,
-                    frn: 0,
-                },
-                match_ranges: Vec::new(),
-            });
-        }
-        self.total_matched = rows.len();
-        self.query_elapsed_us = 10;
-        self.results = rows;
-        if self.results.is_empty() {
+        self.pinned_gen = self.pinned_gen.wrapping_add(1);
+        let request_gen = self.pinned_gen;
+        let pinned_paths = self.settings.pinned_paths.clone();
+
+        if pinned_paths.is_empty() {
+            self.results.clear();
+            self.total_matched = 0;
+            self.query_elapsed_us = 0;
             self.selected_idx = None;
-        } else if reset_selection || self.selected_idx.is_none() {
-            self.select_index(0, cx);
+            self.preview_text = None;
+            self.preview_sha256 = None;
+            self.preview_locks = None;
+            cx.notify();
+            return;
         }
-        cx.notify();
+
+        let prev_selected_path = if !reset_selection {
+            self.selected_idx
+                .and_then(|i| self.results.get(i))
+                .map(|r| r.entry.full_path.clone())
+        } else {
+            None
+        };
+
+        // Resolve metadata off the UI thread so slow/network pinned paths never freeze rendering.
+        cx.spawn(async move |this, cx| {
+            let rows = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut out = Vec::with_capacity(pinned_paths.len());
+                    for p_str in pinned_paths {
+                        let p = PathBuf::from(&p_str);
+                        let meta = std::fs::metadata(&p).ok();
+                        let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+                        let size = meta.as_ref().map_or(0, |m| if is_dir { 0 } else { m.len() });
+                        let modified_secs = meta
+                            .and_then(|m| m.modified().ok())
+                            .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i64)
+                            .unwrap_or(0);
+                        let name = p
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| p_str.clone());
+                        let parent_path = p
+                            .parent()
+                            .map(|pr| pr.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let extension = if is_dir {
+                            String::new()
+                        } else {
+                            p.extension()
+                                .map(|e| e.to_string_lossy().into_owned())
+                                .unwrap_or_default()
+                        };
+                        out.push(ResultRow {
+                            entry: ResolvedEntry {
+                                id: FileId::NONE,
+                                name,
+                                full_path: p_str,
+                                parent_path,
+                                extension,
+                                size,
+                                modified_secs,
+                                is_dir,
+                                is_hidden: false,
+                                volume_idx: 0,
+                                frn: 0,
+                            },
+                            match_ranges: Vec::new(),
+                        });
+                    }
+                    out
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                if app.pinned_gen != request_gen || app.page != Page::Pinned {
+                    return;
+                }
+                app.total_matched = rows.len();
+                app.query_elapsed_us = 10;
+                app.results = rows;
+                if app.results.is_empty() {
+                    app.selected_idx = None;
+                } else if let Some(prev) = prev_selected_path
+                    && let Some(pos) = app.results.iter().position(|r| r.entry.full_path == prev)
+                {
+                    app.selected_idx = Some(pos);
+                } else if reset_selection || app.selected_idx.is_none() {
+                    app.select_index(0, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
@@ -599,6 +663,8 @@ impl AzurchApp {
         self.selected_idx = Some(idx);
         self.preview_sha256 = None;
         self.preview_locks = None;
+        self.preview_gen = self.preview_gen.wrapping_add(1);
+        let request_gen = self.preview_gen;
         self.list_scroll.scroll_to_item(idx, ScrollStrategy::Top);
 
         if self.settings.show_preview || self.quick_look_open {
@@ -609,7 +675,21 @@ impl AzurchApp {
             } else if is_image_ext(&entry.extension) {
                 self.preview_text = None;
             } else {
-                self.preview_text = read_text_preview(&entry.full_path);
+                let target_path = entry.full_path.clone();
+                self.preview_text = Some("Loading preview...".into());
+                cx.spawn(async move |this, cx| {
+                    let preview = cx
+                        .background_executor()
+                        .spawn(async move { read_text_preview(&target_path) })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.preview_gen == request_gen {
+                            app.preview_text = preview;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             }
         }
         cx.notify();
@@ -744,24 +824,35 @@ impl AzurchApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let out_path = dir.join(format!("azurch_export_{ts}.csv"));
-        if let Ok(mut f) = File::create(&out_path) {
-            let _ = writeln!(f, "name,path,extension,size_bytes,modified");
+        let res = (|| -> std::io::Result<usize> {
+            let mut f = File::create(&out_path)?;
+            writeln!(f, "name,path,extension,size_bytes,modified")?;
             for row in &self.results {
                 let e = &row.entry;
                 let esc_name = e.name.replace('"', "\"\"");
                 let esc_path = e.full_path.replace('"', "\"\"");
+                let esc_ext = e.extension.replace('"', "\"\"");
                 let mtime = format_timestamp(e.modified_secs);
-                let _ = writeln!(
+                writeln!(
                     f,
-                    "\"{esc_name}\",\"{esc_path}\",\"{}\",{},\"{mtime}\"",
-                    e.extension, e.size
-                );
+                    "\"{esc_name}\",\"{esc_path}\",\"{esc_ext}\",{},\"{mtime}\"",
+                    e.size
+                )?;
             }
-            let p_str = out_path.to_string_lossy().into_owned();
-            cx.write_to_clipboard(ClipboardItem::new_string(p_str.clone()));
-            self.status_note = format!("Exported {} rows -> {}", self.results.len(), p_str);
-            cx.notify();
+            f.flush()?;
+            Ok(self.results.len())
+        })();
+        match res {
+            Ok(count) => {
+                let p_str = out_path.to_string_lossy().into_owned();
+                cx.write_to_clipboard(ClipboardItem::new_string(p_str.clone()));
+                self.status_note = format!("Exported {count} rows -> {p_str}");
+            }
+            Err(err) => {
+                self.status_note = format!("CSV export failed: {err}");
+            }
         }
+        cx.notify();
     }
 
     fn set_theme(&mut self, theme: ThemeKind, cx: &mut Context<Self>) {
@@ -794,24 +885,54 @@ impl AzurchApp {
         if row.entry.is_dir {
             return;
         }
-        if let Ok(mut f) = File::open(&row.entry.full_path) {
-            let mut hasher = Sha256::new();
-            let mut buf = [0u8; 64 * 1024];
-            while let Ok(n) = f.read(&mut buf) {
-                if n == 0 {
-                    break;
+        let target_path = row.entry.full_path.clone();
+        self.status_note = format!("Hashing {}...", row.entry.name);
+        cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let hash_res = cx
+                .background_executor()
+                .spawn({
+                    let path = target_path.clone();
+                    async move {
+                        let mut f = File::open(&path).ok()?;
+                        let mut hasher = Sha256::new();
+                        let mut buf = [0u8; 64 * 1024];
+                        loop {
+                            let n = f.read(&mut buf).ok()?;
+                            if n == 0 {
+                                break;
+                            }
+                            hasher.update(&buf[..n]);
+                        }
+                        let digest = hasher.finalize();
+                        Some(
+                            digest
+                                .iter()
+                                .map(|b| format!("{b:02x}"))
+                                .collect::<String>(),
+                        )
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let still_selected = app
+                    .selected_idx
+                    .and_then(|i| app.results.get(i))
+                    .is_some_and(|r| r.entry.full_path == target_path);
+                if still_selected {
+                    app.preview_sha256 = hash_res;
+                    if app.preview_sha256.is_some() {
+                        app.status_note = "SHA-256 computed".to_string();
+                    } else {
+                        app.status_note = "SHA-256 failed (unreadable file)".to_string();
+                    }
+                    cx.notify();
                 }
-                hasher.update(&buf[..n]);
-            }
-            let digest = hasher.finalize();
-            self.preview_sha256 = Some(
-                digest
-                    .iter()
-                    .map(|b| format!("{b:02x}"))
-                    .collect::<String>(),
-            );
-            cx.notify();
-        }
+            });
+        })
+        .detach();
     }
 
     fn check_selected_locks(&mut self, cx: &mut Context<Self>) {
@@ -821,8 +942,32 @@ impl AzurchApp {
         let Some(row) = self.results.get(idx) else {
             return;
         };
-        self.preview_locks = Some(azurch_win32::find_locking_processes(&row.entry.full_path));
+        let target_path = row.entry.full_path.clone();
+        self.status_note = format!("Checking locks on {}...", row.entry.name);
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let locks = cx
+                .background_executor()
+                .spawn({
+                    let path = target_path.clone();
+                    async move { azurch_win32::find_locking_processes(&path) }
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let still_selected = app
+                    .selected_idx
+                    .and_then(|i| app.results.get(i))
+                    .is_some_and(|r| r.entry.full_path == target_path);
+                if still_selected {
+                    app.preview_locks = Some(locks);
+                    app.status_note = "Lock check complete".to_string();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     fn open_selected(&mut self) {
@@ -866,12 +1011,34 @@ impl AzurchApp {
         if let Some(idx) = self.selected_idx {
             if let Some(row) = self.results.get(idx) {
                 let path = row.entry.full_path.clone();
-                let vol_idx = row.entry.volume_idx;
-                let frn = row.entry.frn;
-                if azurch_win32::move_to_recycle_bin(&path).is_ok() {
-                    self.engine.index.write().mark_deleted(vol_idx, frn);
-                    self.status_note = format!("Moved {} to Trash", row.entry.name);
-                    self.run_search(false, cx);
+                let name = row.entry.name.clone();
+                let id = row.entry.id;
+                match azurch_win32::move_to_recycle_bin(&path) {
+                    Ok(()) => {
+                        if !id.is_none() {
+                            self.engine.index.write().mark_deleted_by_id(id);
+                        } else {
+                            // Pinned entries carry FileId::NONE; remove matching path from index if present.
+                            let frn = azurch_core::index::hash_path_frn(&path);
+                            let mut idx_guard = self.engine.index.write();
+                            for v_idx in 0..idx_guard.volumes.len() {
+                                if !idx_guard.volumes[v_idx].is_ntfs {
+                                    idx_guard.mark_subtree_deleted(v_idx as u16, frn);
+                                }
+                            }
+                        }
+                        let orig_len = self.settings.pinned_paths.len();
+                        self.settings.pinned_paths.retain(|p| p != &path);
+                        if self.settings.pinned_paths.len() != orig_len {
+                            self.settings.save();
+                        }
+                        self.status_note = format!("Moved {name} to Trash");
+                        self.run_search(false, cx);
+                    }
+                    Err(err) => {
+                        self.status_note = format!("Trash failed for {name}: {err}");
+                        cx.notify();
+                    }
                 }
             }
         }
@@ -1070,9 +1237,13 @@ impl AzurchApp {
                             .when(!self.quick_look_open, |b| b.ghost())
                             .label("Quick Look (F3)")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.selected_idx.is_some() {
+                                if let Some(i) = this.selected_idx {
                                     this.quick_look_open = !this.quick_look_open;
-                                    cx.notify();
+                                    if this.quick_look_open {
+                                        this.select_index(i, cx);
+                                    } else {
+                                        cx.notify();
+                                    }
                                 }
                             })),
                     )
@@ -1141,8 +1312,8 @@ impl AzurchApp {
                             .xsmall()
                             .ghost()
                             .label("Reindex")
-                            .on_click(cx.listener(|this, _, _, _| {
-                                this.engine.start_indexing(Vec::new());
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.rebuild_index_now(cx);
                             })),
                     ),
             )
@@ -2433,8 +2604,8 @@ impl AzurchApp {
                                             .small()
                                             .primary()
                                             .label("Rebuild Index Now")
-                                            .on_click(cx.listener(|this, _, _, _| {
-                                                this.engine.start_indexing(Vec::new());
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.rebuild_index_now(cx);
                                             })),
                                     )
                                     .child(

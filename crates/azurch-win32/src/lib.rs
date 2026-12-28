@@ -54,10 +54,18 @@ mod imp {
             .collect()
     }
 
+    fn check_shell_execute(ret: windows::Win32::Foundation::HINSTANCE, target: &str) -> Result<()> {
+        let code = ret.0 as isize;
+        if code <= 32 {
+            anyhow::bail!("ShellExecuteW failed for {target} (code {code})");
+        }
+        Ok(())
+    }
+
     pub fn open_file(path: &str) -> Result<()> {
         let wide_path = to_wide(path);
         let wide_open = to_wide("open");
-        unsafe {
+        let ret = unsafe {
             ShellExecuteW(
                 None,
                 PCWSTR(wide_open.as_ptr()),
@@ -65,16 +73,16 @@ mod imp {
                 PCWSTR::null(),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
-            );
-        }
-        Ok(())
+            )
+        };
+        check_shell_execute(ret, path)
     }
 
     pub fn open_containing_folder(path: &str) -> Result<()> {
         let explorer = to_wide("explorer.exe");
         let args = to_wide(&format!("/select,\"{path}\""));
         let open = to_wide("open");
-        unsafe {
+        let ret = unsafe {
             ShellExecuteW(
                 None,
                 PCWSTR(open.as_ptr()),
@@ -82,9 +90,9 @@ mod imp {
                 PCWSTR(args.as_ptr()),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
-            );
-        }
-        Ok(())
+            )
+        };
+        check_shell_execute(ret, path)
     }
 
     pub fn open_in_terminal(path: &str) -> Result<()> {
@@ -98,7 +106,7 @@ mod imp {
         let wt = to_wide("wt.exe");
         let args = to_wide(&format!("-d \"{dir_str}\""));
         let open = to_wide("open");
-        unsafe {
+        let ret = unsafe {
             ShellExecuteW(
                 None,
                 PCWSTR(open.as_ptr()),
@@ -106,9 +114,9 @@ mod imp {
                 PCWSTR(args.as_ptr()),
                 PCWSTR::null(),
                 SW_SHOWNORMAL,
-            );
-        }
-        Ok(())
+            )
+        };
+        check_shell_execute(ret, &dir_str)
     }
 
     pub fn show_file_properties(path: &str) -> Result<()> {
@@ -124,7 +132,7 @@ mod imp {
             ..Default::default()
         };
         unsafe {
-            let _ = ShellExecuteExW(&mut info);
+            ShellExecuteExW(&mut info)?;
         }
         Ok(())
     }
@@ -265,7 +273,7 @@ mod imp {
                     return;
                 }
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID_TOGGLE {
                         summon_azurch_window();
                         let _ = tx.send(HotkeyAction::ToggleWindow);
@@ -346,13 +354,15 @@ mod imp {
                 };
 
                 let tip = to_wide("Azurch — Press Alt+Space to search");
-                let copy_len = tip.len().min(nid.szTip.len());
+                let max_tip = nid.szTip.len().saturating_sub(1);
+                let copy_len = tip.len().min(max_tip);
                 nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+                nid.szTip[copy_len] = 0;
 
                 let _ = Shell_NotifyIconW(NIM_ADD, &nid);
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, Some(hwnd), 0, 0).as_bool() {
+                while GetMessageW(&mut msg, Some(hwnd), 0, 0).0 > 0 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -385,32 +395,46 @@ mod imp {
             RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
             KEY_WRITE, REG_SZ,
         };
+        const ERROR_FILE_NOT_FOUND_CODE: u32 = 2;
+
         let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
         let val_name = to_wide("Azurch");
         let mut hkey = Default::default();
         let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_WRITE, &mut hkey) };
         if status.0 != 0 {
-            anyhow::bail!("Failed to open Run registry key");
+            anyhow::bail!("Failed to open Run registry key (code {})", status.0);
         }
-        if enable {
-            let exe = std::env::current_exe()?;
-            let cmd = format!("\"{}\"", exe.display());
-            let wide_cmd = to_wide(&cmd);
-            let bytes = unsafe {
-                std::slice::from_raw_parts(wide_cmd.as_ptr() as *const u8, wide_cmd.len() * 2)
-            };
-            unsafe {
-                let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes));
+        let op_res = if enable {
+            match std::env::current_exe() {
+                Ok(exe) => {
+                    let cmd = format!("\"{}\"", exe.display());
+                    let wide_cmd = to_wide(&cmd);
+                    let bytes = unsafe {
+                        std::slice::from_raw_parts(wide_cmd.as_ptr() as *const u8, wide_cmd.len() * 2)
+                    };
+                    let err = unsafe {
+                        RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes))
+                    };
+                    if err.0 != 0 {
+                        Err(anyhow::anyhow!("RegSetValueExW failed (code {})", err.0))
+                    } else {
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(e.into()),
             }
         } else {
-            unsafe {
-                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            let err = unsafe { RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr())) };
+            if err.0 != 0 && err.0 != ERROR_FILE_NOT_FOUND_CODE {
+                Err(anyhow::anyhow!("RegDeleteValueW failed (code {})", err.0))
+            } else {
+                Ok(())
             }
-        }
+        };
         unsafe {
             let _ = RegCloseKey(hkey);
         }
-        Ok(())
+        op_res
     }
 }
 
@@ -426,7 +450,7 @@ mod imp {
         #[cfg(not(target_os = "macos"))]
         let cmd = "xdg-open";
 
-        let _ = Command::new(cmd).arg(path).spawn();
+        Command::new(cmd).arg(path).spawn()?;
         Ok(())
     }
 
@@ -444,10 +468,10 @@ mod imp {
         } else {
             p.parent().unwrap_or(p)
         };
-        let _ = Command::new("x-terminal-emulator")
+        Command::new("x-terminal-emulator")
             .current_dir(dir)
             .spawn()
-            .or_else(|_| Command::new("gnome-terminal").current_dir(dir).spawn());
+            .or_else(|_| Command::new("gnome-terminal").current_dir(dir).spawn())?;
         Ok(())
     }
 
@@ -456,9 +480,14 @@ mod imp {
     }
 
     pub fn move_to_recycle_bin(path: &str) -> Result<()> {
-        let status = Command::new("gio").args(["trash", path]).status();
-        if status.is_err() {
-            let _ = Command::new("trash-put").arg(path).status();
+        if let Ok(status) = Command::new("gio").args(["trash", path]).status()
+            && status.success()
+        {
+            return Ok(());
+        }
+        let status = Command::new("trash-put").arg(path).status()?;
+        if !status.success() {
+            anyhow::bail!("Failed to move {path} to trash (exit status: {status})");
         }
         Ok(())
     }

@@ -117,7 +117,7 @@ impl FileIndex {
     }
 
     pub fn add_volume(&mut self, root_path: String, label: String, is_ntfs: bool) -> u16 {
-        let id = self.volumes.len() as u16;
+        let id = u16::try_from(self.volumes.len()).expect("Azurch volume limit (u16::MAX) exceeded");
         self.volumes.push(VolumeInfo {
             id,
             root_path,
@@ -148,7 +148,11 @@ impl FileIndex {
     }
 
     fn push_name(&mut self, name: &str, is_dir: bool) -> (u32, u16, u16) {
-        let offset = self.names_arena.len() as u32;
+        if self.names_arena.len() + name.len() > u32::MAX as usize {
+            self.compact_arena();
+        }
+        let offset =
+            u32::try_from(self.names_arena.len()).expect("Azurch names arena limit (4 GB) exceeded");
         let max_len = name.floor_char_boundary(u16::MAX as usize);
         let safe_name = &name[..max_len];
         self.names_arena.push_str(safe_name);
@@ -157,7 +161,7 @@ impl FileIndex {
         let ext_offset = if is_dir {
             u16::MAX
         } else if let Some(dot_pos) = safe_name.rfind('.') {
-            if dot_pos > 0 && dot_pos + 1 < safe_name.len() {
+            if dot_pos > 0 && dot_pos + 1 < safe_name.len() && dot_pos + 1 < u16::MAX as usize {
                 (dot_pos + 1) as u16
             } else {
                 u16::MAX
@@ -167,6 +171,28 @@ impl FileIndex {
         };
 
         (offset, len, ext_offset)
+    }
+
+    /// Rebuilds `names_arena` keeping only live (non-deleted) entries' names to reclaim space
+    /// left behind by repeated renames and deletions.
+    pub fn compact_arena(&mut self) {
+        let mut new_arena = String::with_capacity(self.active_count.saturating_mul(24));
+        for entry in &mut self.entries {
+            if entry.flags.is_deleted() {
+                entry.name_offset = 0;
+                entry.name_len = 0;
+                entry.ext_offset = u16::MAX;
+                continue;
+            }
+            let start = entry.name_offset as usize;
+            let end = start + entry.name_len as usize;
+            let name = &self.names_arena[start..end];
+            let new_offset = u32::try_from(new_arena.len())
+                .expect("Azurch names arena limit (4 GB) exceeded after compaction");
+            new_arena.push_str(name);
+            entry.name_offset = new_offset;
+        }
+        self.names_arena = new_arena;
     }
 
     /// Inserts or updates a file entry by `(volume_idx, frn)`.
@@ -181,12 +207,53 @@ impl FileIndex {
         modified_secs: i64,
         flags: u8,
     ) -> FileId {
+        self.upsert_inner(volume_idx, frn, parent, name, size, modified_secs, flags, false)
+    }
+
+    /// Inserts or updates a file entry while preserving existing `size` and `modified_secs`
+    /// if the entry already exists (used for NTFS USN rename/create events that lack stats).
+    #[allow(clippy::too_many_arguments)]
+    pub fn upsert_preserving_stats(
+        &mut self,
+        volume_idx: u16,
+        frn: u64,
+        parent: FileId,
+        name: &str,
+        size: u64,
+        modified_secs: i64,
+        flags: u8,
+    ) -> FileId {
+        self.upsert_inner(volume_idx, frn, parent, name, size, modified_secs, flags, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upsert_inner(
+        &mut self,
+        volume_idx: u16,
+        frn: u64,
+        parent: FileId,
+        name: &str,
+        size: u64,
+        modified_secs: i64,
+        flags: u8,
+        preserve_stats: bool,
+    ) -> FileId {
         let is_dir = (flags & EntryFlags::DIR) != 0;
 
         if let Some(&existing_id) = self.frn_map.get(&(volume_idx, frn)) {
             let existing = &self.entries[existing_id.0 as usize];
             let was_deleted = existing.flags.is_deleted();
             let same_name = self.entry_name(existing) == name;
+            let keep_size = if preserve_stats && !was_deleted && size == 0 {
+                existing.size
+            } else {
+                size
+            };
+            let keep_mtime = if preserve_stats && !was_deleted && modified_secs == 0 {
+                existing.modified_secs
+            } else {
+                modified_secs
+            };
 
             let (name_offset, name_len, ext_offset) = if same_name {
                 (existing.name_offset, existing.name_len, existing.ext_offset)
@@ -196,8 +263,8 @@ impl FileIndex {
 
             let entry = &mut self.entries[existing_id.0 as usize];
             entry.parent = parent;
-            entry.size = size;
-            entry.modified_secs = modified_secs;
+            entry.size = keep_size;
+            entry.modified_secs = keep_mtime;
             entry.name_offset = name_offset;
             entry.name_len = name_len;
             entry.ext_offset = ext_offset;
@@ -214,7 +281,9 @@ impl FileIndex {
         }
 
         let (name_offset, name_len, ext_offset) = self.push_name(name, is_dir);
-        let id = FileId(self.entries.len() as u32);
+        let id = FileId(
+            u32::try_from(self.entries.len()).expect("Azurch entry limit (u32::MAX) exceeded"),
+        );
         self.entries.push(FileEntry {
             parent,
             frn,
@@ -236,18 +305,68 @@ impl FileIndex {
 
     pub fn mark_deleted(&mut self, volume_idx: u16, frn: u64) -> bool {
         if let Some(&id) = self.frn_map.get(&(volume_idx, frn)) {
-            let entry = &mut self.entries[id.0 as usize];
-            if !entry.flags.is_deleted() {
-                entry.flags.0 |= EntryFlags::DELETED;
-                self.active_count = self.active_count.saturating_sub(1);
-                self.deleted_count += 1;
-                if let Some(vol) = self.volumes.get_mut(volume_idx as usize) {
-                    vol.entry_count = vol.entry_count.saturating_sub(1);
-                }
-                return true;
-            }
+            return self.mark_deleted_by_id(id);
         }
         false
+    }
+
+    pub fn mark_deleted_by_id(&mut self, id: FileId) -> bool {
+        if let Some(entry) = self.entries.get_mut(id.0 as usize)
+            && !entry.flags.is_deleted()
+        {
+            let volume_idx = entry.volume_idx;
+            entry.flags.0 |= EntryFlags::DELETED;
+            self.active_count = self.active_count.saturating_sub(1);
+            self.deleted_count += 1;
+            if let Some(vol) = self.volumes.get_mut(volume_idx as usize) {
+                vol.entry_count = vol.entry_count.saturating_sub(1);
+            }
+            return true;
+        }
+        false
+    }
+
+    /// Marks an entry and all active descendants on the same volume as deleted.
+    /// Useful when a directory is renamed or removed on non-NTFS filesystems where
+    /// child FRNs are path-hashed.
+    pub fn mark_subtree_deleted(&mut self, volume_idx: u16, root_frn: u64) -> usize {
+        let Some(&root_id) = self.frn_map.get(&(volume_idx, root_frn)) else {
+            return 0;
+        };
+        let is_dir = self
+            .entries
+            .get(root_id.0 as usize)
+            .is_some_and(|e| e.flags.is_dir());
+        let mut count = usize::from(self.mark_deleted_by_id(root_id));
+        if !is_dir {
+            return count;
+        }
+        let mut to_delete = Vec::new();
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.volume_idx != volume_idx || entry.flags.is_deleted() {
+                continue;
+            }
+            let mut cur = entry.parent;
+            let mut guard = 0usize;
+            while !cur.is_none() && (cur.0 as usize) < self.entries.len() && guard < 128 {
+                if cur == root_id {
+                    to_delete.push(FileId(idx as u32));
+                    break;
+                }
+                let parent_entry = &self.entries[cur.0 as usize];
+                if parent_entry.parent == cur {
+                    break;
+                }
+                cur = parent_entry.parent;
+                guard += 1;
+            }
+        }
+        for id in to_delete {
+            if self.mark_deleted_by_id(id) {
+                count += 1;
+            }
+        }
+        count
     }
 
     /// Reconstructs the full path by walking parent pointers up to the volume root.
@@ -297,6 +416,61 @@ impl FileIndex {
             out.push_str(root);
         }
         out
+    }
+
+    /// Checks whether the resolved path of `id` contains `needle_lower` (ASCII case-insensitive)
+    /// reusing `scratch` to avoid per-entry heap allocations during query evaluation.
+    #[inline]
+    pub fn path_contains_lower(&self, id: FileId, needle_lower: &str, scratch: &mut String) -> bool {
+        if id.is_none() || (id.0 as usize) >= self.entries.len() {
+            return false;
+        }
+        scratch.clear();
+        let mut parts: [FileId; 128] = [FileId::NONE; 128];
+        let mut depth = 0usize;
+        let mut current = id;
+        let mut volume_idx = 0u16;
+
+        while !current.is_none() && (current.0 as usize) < self.entries.len() && depth < parts.len()
+        {
+            let entry = &self.entries[current.0 as usize];
+            volume_idx = entry.volume_idx;
+            parts[depth] = current;
+            depth += 1;
+            if entry.parent == current {
+                break;
+            }
+            current = entry.parent;
+        }
+
+        let root = self
+            .volumes
+            .get(volume_idx as usize)
+            .map(|v| v.root_path.as_str())
+            .unwrap_or("");
+        let sep = if root.contains('\\') { '\\' } else { '/' };
+        let trimmed_root = root.trim_end_matches(['/', '\\']);
+        for ch in trimmed_root.chars() {
+            scratch.push(ch.to_ascii_lowercase());
+        }
+        for &part_id in parts[..depth].iter().rev() {
+            let name = self.entry_name(&self.entries[part_id.0 as usize]);
+            if name.is_empty() {
+                continue;
+            }
+            if !scratch.ends_with(sep) {
+                scratch.push(sep);
+            }
+            for ch in name.chars() {
+                scratch.push(ch.to_ascii_lowercase());
+            }
+        }
+        if scratch.is_empty() && !root.is_empty() {
+            for ch in root.chars() {
+                scratch.push(ch.to_ascii_lowercase());
+            }
+        }
+        scratch.contains(needle_lower)
     }
 
     /// Allocation-free check whether this entry or any ancestor directory name

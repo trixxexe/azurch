@@ -46,6 +46,15 @@ impl AzurchEngine {
     /// delta catch-up), falling back to `jwalk` + `notify` on non-NTFS volumes or
     /// when running without Administrator privileges.
     pub fn start_indexing(&self, custom_roots: Vec<PathBuf>) {
+        self.start_indexing_inner(custom_roots, false);
+    }
+
+    /// Forces a full rebuild from disk, skipping any cached snapshot or USN delta catch-up.
+    pub fn rebuild_index(&self, custom_roots: Vec<PathBuf>) {
+        self.start_indexing_inner(custom_roots, true);
+    }
+
+    fn start_indexing_inner(&self, custom_roots: Vec<PathBuf>, force_rebuild: bool) {
         if self
             .indexing_active
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
@@ -65,12 +74,12 @@ impl AzurchEngine {
 
         let index = Arc::clone(&self.index);
         let tx = self.event_tx.clone();
-        #[cfg_attr(not(windows), allow(unused_variables))]
         let stop = new_stop;
         let watchers_ref = Arc::clone(&self.watchers);
         let active_flag = Arc::clone(&self.indexing_active);
+        let active_flag_on_err = Arc::clone(&self.indexing_active);
 
-        std::thread::Builder::new()
+        let spawn_res = std::thread::Builder::new()
             .name("azurch-indexer".to_string())
             .spawn(move || {
                 struct ResetGuard(Arc<AtomicBool>);
@@ -81,9 +90,10 @@ impl AzurchEngine {
                 }
                 let _guard = ResetGuard(active_flag);
 
-                // 1. Load snapshot for instant cold-start results
+                // 1. Load snapshot for instant cold-start results (skip when forcing rebuild)
                 let snap_path = snapshot::default_snapshot_path();
-                if custom_roots.is_empty()
+                if !force_rebuild
+                    && custom_roots.is_empty()
                     && let Ok(loaded) = snapshot::load_snapshot(&snap_path)
                 {
                     let count = loaded.active_count;
@@ -97,63 +107,70 @@ impl AzurchEngine {
                     if custom_roots.is_empty() {
                         let ntfs_vols = ntfs::discover_ntfs_volumes();
                         if !ntfs_vols.is_empty() {
-                            let existing_vols = index.read().volumes.clone();
-                            let can_catch_up = !existing_vols.is_empty()
-                                && ntfs_vols.iter().all(|nv| {
-                                    existing_vols.iter().any(|ev| {
-                                        ev.is_ntfs
-                                            && ev.root_path == nv.root_path
-                                            && ev.usn_journal_id != 0
-                                    })
-                                });
+                            if !force_rebuild {
+                                let existing_vols = index.read().volumes.clone();
+                                let can_catch_up = !existing_vols.is_empty()
+                                    && ntfs_vols.iter().all(|nv| {
+                                        existing_vols.iter().any(|ev| {
+                                            ev.is_ntfs
+                                                && ev.root_path == nv.root_path
+                                                && ev.usn_journal_id != 0
+                                        })
+                                    });
 
-                            if can_catch_up {
-                                let mut all_ok = true;
-                                for vol in &ntfs_vols {
-                                    if let Some(ev) = existing_vols
-                                        .iter()
-                                        .find(|ev| ev.root_path == vol.root_path)
-                                    {
-                                        match ntfs::catch_up_ntfs_volume(
-                                            &index,
-                                            vol,
-                                            ev.id,
-                                            ev.usn_journal_id,
-                                            ev.next_usn,
-                                        ) {
-                                            Ok(new_usn) => {
-                                                ntfs::spawn_usn_watcher(
-                                                    Arc::clone(&index),
-                                                    vol.clone(),
-                                                    ev.id,
-                                                    ev.usn_journal_id,
-                                                    new_usn,
-                                                    Arc::clone(&stop),
-                                                    Some(tx.clone()),
-                                                );
-                                            }
-                                            Err(e) => {
-                                                warn!("USN catch-up failed ({}), doing full MFT scan", e);
-                                                all_ok = false;
-                                                break;
+                                if can_catch_up {
+                                    let mut all_ok = true;
+                                    for vol in &ntfs_vols {
+                                        if let Some(ev) = existing_vols
+                                            .iter()
+                                            .find(|ev| ev.root_path == vol.root_path)
+                                        {
+                                            match ntfs::catch_up_ntfs_volume(
+                                                &index,
+                                                vol,
+                                                ev.id,
+                                                ev.usn_journal_id,
+                                                ev.next_usn,
+                                            ) {
+                                                Ok(new_usn) => {
+                                                    ntfs::spawn_usn_watcher(
+                                                        Arc::clone(&index),
+                                                        vol.clone(),
+                                                        ev.id,
+                                                        ev.usn_journal_id,
+                                                        new_usn,
+                                                        Arc::clone(&stop),
+                                                        Some(tx.clone()),
+                                                    );
+                                                }
+                                                Err(e) => {
+                                                    warn!("USN catch-up failed ({}), doing full MFT scan", e);
+                                                    all_ok = false;
+                                                    break;
+                                                }
                                             }
                                         }
                                     }
-                                }
-                                if all_ok {
-                                    let total = index.read().active_count;
-                                    let _ = tx.send(IndexEvent::ScanFinished {
-                                        root: "Snapshot + USN".into(),
-                                        count: total,
-                                        elapsed_ms: 0,
-                                        is_ntfs: true,
-                                    });
-                                    let _ = snapshot::save_snapshot(&index.read(), &snap_path);
-                                    return;
+                                    if all_ok {
+                                        let total = index.read().active_count;
+                                        let _ = tx.send(IndexEvent::ScanFinished {
+                                            root: "Snapshot + USN".into(),
+                                            count: total,
+                                            elapsed_ms: 0,
+                                            is_ntfs: true,
+                                        });
+                                        let _ = snapshot::save_snapshot(&index.read(), &snap_path);
+                                        spawn_bulk_hydration(
+                                            Arc::clone(&index),
+                                            Arc::clone(&stop),
+                                            tx.clone(),
+                                        );
+                                        return;
+                                    }
                                 }
                             }
 
-                            // Full MFT sweep when no valid snapshot exists
+                            // Full MFT sweep when no valid snapshot exists or rebuild forced
                             *index.write() = FileIndex::with_capacity(262_144);
                             for vol in ntfs_vols {
                                 match ntfs::index_ntfs_volume(&index, &vol, Some(&tx)) {
@@ -191,10 +208,18 @@ impl AzurchEngine {
                                 }
                             }
                             let _ = snapshot::save_snapshot(&index.read(), &snap_path);
+                            spawn_bulk_hydration(
+                                Arc::clone(&index),
+                                Arc::clone(&stop),
+                                tx.clone(),
+                            );
                             return;
                         }
                     }
                 }
+
+                #[cfg(not(windows))]
+                let _ = &stop;
 
                 let roots = if custom_roots.is_empty() {
                     default_fallback_roots()
@@ -223,12 +248,24 @@ impl AzurchEngine {
                     }
                 }
                 let _ = snapshot::save_snapshot(&index.read(), &snap_path);
-            })
-            .ok();
+            });
+
+        if let Err(err) = spawn_res {
+            active_flag_on_err.store(false, Ordering::SeqCst);
+            let _ = self
+                .event_tx
+                .send(IndexEvent::Error(format!("Failed to start indexer: {err}")));
+        }
     }
 
     pub fn save_snapshot_now(&self) {
         let snap_path = snapshot::default_snapshot_path();
+        {
+            let mut guard = self.index.write();
+            if guard.deleted_count > 1024 && guard.deleted_count > guard.active_count / 2 {
+                guard.compact_arena();
+            }
+        }
         let _ = snapshot::save_snapshot(&self.index.read(), &snap_path);
     }
 
@@ -375,6 +412,87 @@ impl Drop for AzurchEngine {
     }
 }
 
+#[cfg(windows)]
+fn spawn_bulk_hydration(
+    index: Arc<RwLock<FileIndex>>,
+    stop: Arc<AtomicBool>,
+    tx: Sender<IndexEvent>,
+) {
+    let _ = std::thread::Builder::new()
+        .name("azurch-hydrator".to_string())
+        .spawn(move || {
+            const BATCH_SIZE: usize = 1_024;
+            let mut cursor = 0usize;
+            let mut batches_since_notify = 0usize;
+            while !stop.load(Ordering::Relaxed) {
+                let batch: Vec<(index::FileId, String)> = {
+                    let guard = index.read();
+                    if cursor >= guard.entries.len() {
+                        break;
+                    }
+                    let mut out = Vec::with_capacity(BATCH_SIZE);
+                    while cursor < guard.entries.len() && out.len() < BATCH_SIZE {
+                        let e = &guard.entries[cursor];
+                        let id = index::FileId(cursor as u32);
+                        cursor += 1;
+                        if !e.flags.is_deleted() && e.size == 0 && e.modified_secs == 0 {
+                            out.push((id, guard.resolve_path(id)));
+                        }
+                    }
+                    out
+                };
+
+                if batch.is_empty() {
+                    continue;
+                }
+
+                let mut updates = Vec::with_capacity(batch.len());
+                for (id, path) in batch {
+                    if stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    match std::fs::metadata(&path) {
+                        Ok(meta) => {
+                            let sz = if meta.is_dir() { 0 } else { meta.len() };
+                            let mt = meta
+                                .modified()
+                                .ok()
+                                .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(1);
+                            updates.push((id, sz, mt.max(1)));
+                        }
+                        Err(_) => {
+                            updates.push((id, 0, -1));
+                        }
+                    }
+                }
+
+                if !updates.is_empty() {
+                    let mut guard = index.write();
+                    for (id, sz, mt) in updates {
+                        if let Some(e) = guard.entries.get_mut(id.0 as usize)
+                            && e.size == 0
+                            && e.modified_secs == 0
+                        {
+                            e.size = sz;
+                            e.modified_secs = mt;
+                        }
+                    }
+                    batches_since_notify += 1;
+                    if batches_since_notify >= 16 {
+                        batches_since_notify = 0;
+                        let _ = tx.send(IndexEvent::LiveChange);
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            if batches_since_notify > 0 {
+                let _ = tx.send(IndexEvent::LiveChange);
+            }
+        });
+}
+
 fn default_fallback_roots() -> Vec<PathBuf> {
     if let Some(home) = dirs::home_dir() {
         vec![home]
@@ -492,5 +610,119 @@ mod tests {
         let _ = std::fs::remove_file(&snap);
         assert_eq!(loaded.active_count, 2);
         assert_eq!(loaded.resolve_path(b_id), "C:\\beta.log");
+    }
+
+    #[test]
+    fn regression_fixes_query_content_index_and_scanner() {
+        let mut idx = FileIndex::with_capacity(16);
+        let v = idx.add_volume("/ws".into(), "ws".into(), false);
+        let dir_id = idx.upsert(v, 100, FileId::NONE, "Docs", 0, 1000, EntryFlags::DIR);
+        let sub_id = idx.upsert(v, 101, dir_id, "Sub", 0, 1000, EntryFlags::DIR);
+        let child_id = idx.upsert(v, 102, sub_id, "café_notes.md", 4096, 5555, 0);
+        let alpha_id = idx.upsert(v, 103, FileId::NONE, "Alpha.rs", 1024, 2000, 0);
+        let _beta_id = idx.upsert(v, 104, FileId::NONE, "beta.rs", 1024, 2000, 0);
+
+        // Negated content: must not trigger a positive content search
+        let q_neg_c = ParsedQuery::parse("!content:secret ext:rs", FilterPreset::All, false);
+        assert!(q_neg_c.content_query.is_none());
+
+        // Regex with alternation | must not split into broken OR clauses
+        let q_re = ParsedQuery::parse("/(alpha|beta)\\.rs/", FilterPreset::All, false);
+        let res_re = execute_query(&idx, &q_re, 10);
+        assert_eq!(res_re.total_matched, 2);
+
+        // Case-sensitive regex must respect case_sensitive flag
+        let q_re_cs = ParsedQuery::parse("/^alpha\\.rs$/", FilterPreset::All, true);
+        let res_re_cs = execute_query(&idx, &q_re_cs, 10);
+        assert_eq!(res_re_cs.total_matched, 0);
+        let q_re_cs2 = ParsedQuery::parse("/^Alpha\\.rs$/", FilterPreset::All, true);
+        assert_eq!(execute_query(&idx, &q_re_cs2, 10).total_matched, 1);
+
+        // Empty regex // must not become a match-all Term::Regex
+        let q_empty_re = ParsedQuery::parse("//", FilterPreset::All, false);
+        assert_eq!(execute_query(&idx, &q_empty_re, 10).total_matched, 0);
+
+        // Invalid size range must not silently ignore invalid upper bound
+        let q_bad_sz = ParsedQuery::parse("size:1kb..bogus", FilterPreset::All, false);
+        assert_eq!(execute_query(&idx, &q_bad_sz, 10).total_matched, 0);
+
+        // PathContains uses reusable scratch buffer and matches case-insensitively
+        let mut scratch = String::new();
+        assert!(idx.path_contains_lower(child_id, "/docs/sub/", &mut scratch));
+        assert!(!idx.path_contains_lower(alpha_id, "/docs/", &mut scratch));
+
+        // UTF-8 fuzzy match must yield valid UTF-8 char boundaries
+        let q_fz_utf8 = ParsedQuery::parse("~é_n", FilterPreset::All, false);
+        let res_fz = execute_query(&idx, &q_fz_utf8, 10);
+        assert_eq!(res_fz.total_matched, 1);
+        let (s, e) = res_fz.hits[0].match_ranges[0];
+        let cname = idx.entry_name(&idx.entries[child_id.0 as usize]);
+        assert!(cname.is_char_boundary(s) && cname.is_char_boundary(e));
+        assert_eq!(&cname[s..e], "é_n");
+
+        // upsert_preserving_stats retains size & modified_secs on rename
+        idx.upsert_preserving_stats(v, 102, sub_id, "renamed_café.md", 0, 0, 0);
+        let ce = &idx.entries[child_id.0 as usize];
+        assert_eq!(ce.size, 4096);
+        assert_eq!(ce.modified_secs, 5555);
+        assert_eq!(idx.entry_name(ce), "renamed_café.md");
+
+        // mark_subtree_deleted deletes directory + nested descendants, leaves siblings
+        let removed = idx.mark_subtree_deleted(v, 100);
+        assert_eq!(removed, 3);
+        assert_eq!(idx.active_count, 2);
+
+        // compact_arena reclaims dead name bytes while keeping live entries valid
+        let before_len = idx.names_arena.len();
+        idx.compact_arena();
+        assert!(idx.names_arena.len() < before_len);
+        assert_eq!(idx.resolve_path(alpha_id), "/ws/Alpha.rs");
+
+        // content_search offsets match trimmed & clipped line_preview
+        let tmp = std::env::temp_dir().join("azurch_test_content_offset.rs");
+        let long_prefix = "a".repeat(260);
+        let content = format!(
+            "    let greeting = \"AzurchHit\";\n{long_prefix} NeedleHere end\n"
+        );
+        std::fs::write(&tmp, content).unwrap();
+        let c1 = search_file_contents(
+            &[(alpha_id, tmp.to_string_lossy().into_owned(), 0)],
+            "azurchhit",
+            10,
+            5,
+        );
+        assert_eq!(c1.matches.len(), 1);
+        let m1 = &c1.matches[0];
+        assert_eq!(
+            &m1.line_preview[m1.match_start..m1.match_end],
+            "AzurchHit"
+        );
+        let c2 = search_file_contents(
+            &[(alpha_id, tmp.to_string_lossy().into_owned(), 0)],
+            "needlehere",
+            10,
+            5,
+        );
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(c2.matches.len(), 1);
+        let m2 = &c2.matches[0];
+        assert_eq!(
+            &m2.line_preview[m2.match_start..m2.match_end],
+            "NeedleHere"
+        );
+
+        // Concurrent-safe snapshot save leaves no temp files behind
+        let snap_dir = std::env::temp_dir().join("azurch_snap_test_dir");
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        std::fs::create_dir_all(&snap_dir).unwrap();
+        let snap_path = snap_dir.join("test.idx");
+        snapshot::save_snapshot(&idx, &snap_path).unwrap();
+        snapshot::save_snapshot(&idx, &snap_path).unwrap();
+        let entries: Vec<_> = std::fs::read_dir(&snap_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .collect();
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        assert_eq!(entries.len(), 1);
     }
 }

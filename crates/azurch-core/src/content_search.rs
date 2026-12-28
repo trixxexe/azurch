@@ -86,8 +86,10 @@ fn scan_single_file(
     needle_lower: &[u8],
     max_matches: usize,
 ) -> Vec<ContentMatch> {
+    use std::io::Read;
+
     let p = Path::new(path);
-    let Ok(file) = File::open(p) else {
+    let Ok(mut file) = File::open(p) else {
         return Vec::new();
     };
     let Ok(meta) = file.metadata() else {
@@ -98,7 +100,7 @@ fn scan_single_file(
         return Vec::new();
     }
 
-    // Use mmap for larger files, direct read for small files.
+    // Use mmap for larger files, direct read from the open handle for small files.
     let owned_buf;
     let mmap_guard;
     let bytes: &[u8] = if len >= 16 * 1024 {
@@ -108,9 +110,10 @@ fn scan_single_file(
         mmap_guard = mmap;
         &mmap_guard[..]
     } else {
-        let Ok(buf) = std::fs::read(p) else {
+        let mut buf = Vec::with_capacity(len as usize);
+        if file.read_to_end(&mut buf).is_err() {
             return Vec::new();
-        };
+        }
         owned_buf = buf;
         &owned_buf[..]
     };
@@ -137,24 +140,57 @@ fn scan_single_file(
 
         if line_bytes.len() >= needle_lower.len() && line_bytes.len() <= 8192 {
             let line_str = String::from_utf8_lossy(line_bytes);
-            let line_low = line_str.to_ascii_lowercase();
-            if let Some(col) = finder.find(line_low.as_bytes()) {
-                let preview = line_str.trim_end_matches('\r').trim().to_string();
-                let clipped = if preview.len() > 220 {
-                    let end = preview.floor_char_boundary(220);
-                    format!("{}...", &preview[..end])
+            let untrimmed = line_str.trim_end_matches('\r');
+            let preview = untrimmed.trim();
+            let preview_low = preview.to_ascii_lowercase();
+            let (target_col, target_end, source_str) =
+                if let Some(col) = finder.find(preview_low.as_bytes()) {
+                    (col, col + needle_lower.len(), preview)
                 } else {
-                    preview
+                    let full_low = untrimmed.to_ascii_lowercase();
+                    let Some(col) = finder.find(full_low.as_bytes()) else {
+                        offset = line_end + 1;
+                        line_num += 1;
+                        continue;
+                    };
+                    (col, col + needle_lower.len(), untrimmed)
                 };
-                results.push(ContentMatch {
-                    file_id,
-                    path: path.to_string(),
-                    line_number: line_num,
-                    line_preview: clipped,
-                    match_start: col,
-                    match_end: col + needle_lower.len(),
-                });
-            }
+
+            let max_preview = 220usize;
+            let (clipped, match_start, match_end) = if source_str.len() > max_preview {
+                // Center the preview window around the match when possible.
+                let desired_start = target_col.saturating_sub(max_preview / 3);
+                let win_start = source_str.floor_char_boundary(desired_start);
+                let win_end = source_str.floor_char_boundary((win_start + max_preview).min(source_str.len()));
+                let slice = &source_str[win_start..win_end];
+                let prefix = if win_start > 0 { "..." } else { "" };
+                let suffix = if win_end < source_str.len() { "..." } else { "" };
+                let adj_start = target_col.saturating_sub(win_start) + prefix.len();
+                let adj_end = target_end
+                    .saturating_sub(win_start)
+                    .min(slice.len())
+                    + prefix.len();
+                (
+                    format!("{prefix}{slice}{suffix}"),
+                    adj_start.min(prefix.len() + slice.len()),
+                    adj_end.min(prefix.len() + slice.len()),
+                )
+            } else {
+                (
+                    source_str.to_string(),
+                    target_col.min(source_str.len()),
+                    target_end.min(source_str.len()),
+                )
+            };
+
+            results.push(ContentMatch {
+                file_id,
+                path: path.to_string(),
+                line_number: line_num,
+                line_preview: clipped,
+                match_start,
+                match_end,
+            });
         }
 
         offset = line_end + 1;

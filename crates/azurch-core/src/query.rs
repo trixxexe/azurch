@@ -121,18 +121,19 @@ impl ParsedQuery {
                 (false, tok.as_str())
             };
 
-            if let Some(cq) = body
-                .strip_prefix("content:")
-                .or_else(|| body.strip_prefix("c:"))
+            if let Some(cq) = strip_prefix_ci(body, "content:")
+                .or_else(|| strip_prefix_ci(body, "c:"))
             {
-                let clean = cq.trim_matches('"').to_string();
-                if !clean.is_empty() {
-                    content_query = Some(clean);
+                if !negated {
+                    let clean = cq.trim_matches('"').to_string();
+                    if !clean.is_empty() {
+                        content_query = Some(clean);
+                    }
                 }
                 continue;
             }
 
-            if let Some(term) = parse_term(body) {
+            if let Some(term) = parse_term(body, case_sensitive) {
                 current_and.push(QueryClause { negated, term });
             }
         }
@@ -164,15 +165,40 @@ impl ParsedQuery {
     }
 }
 
+#[inline]
+fn strip_prefix_ci<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = s.as_bytes().get(..prefix.len())?;
+    if head.eq_ignore_ascii_case(prefix.as_bytes()) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
 fn tokenize(input: &str) -> Vec<String> {
     let mut tokens = Vec::new();
     let mut buf = String::new();
     let mut in_quotes = false;
+    let mut in_regex = false;
+    let mut prev_backslash = false;
 
     for ch in input.chars() {
+        if in_regex {
+            buf.push(ch);
+            if ch == '/' && !prev_backslash {
+                in_regex = false;
+            }
+            prev_backslash = ch == '\\' && !prev_backslash;
+            continue;
+        }
         match ch {
             '"' => {
                 in_quotes = !in_quotes;
+                buf.push(ch);
+            }
+            '/' if !in_quotes && (buf.is_empty() || buf == "!") => {
+                in_regex = true;
+                prev_backslash = false;
                 buf.push(ch);
             }
             c if c.is_whitespace() && !in_quotes => {
@@ -195,7 +221,7 @@ fn tokenize(input: &str) -> Vec<String> {
     tokens
 }
 
-fn parse_term(body: &str) -> Option<Term> {
+fn parse_term(body: &str, case_sensitive: bool) -> Option<Term> {
     if body.eq_ignore_ascii_case("file:") {
         return Some(Term::OnlyFiles);
     }
@@ -206,7 +232,7 @@ fn parse_term(body: &str) -> Option<Term> {
         return Some(Term::OnlyEmpty);
     }
 
-    if let Some(exts) = body.strip_prefix("ext:") {
+    if let Some(exts) = strip_prefix_ci(body, "ext:") {
         let list: Vec<String> = exts
             .split([';', ','])
             .map(|s| s.trim().trim_start_matches('.').to_ascii_lowercase())
@@ -217,23 +243,20 @@ fn parse_term(body: &str) -> Option<Term> {
         }
     }
 
-    if let Some(p) = body
-        .strip_prefix("path:")
-        .or_else(|| body.strip_prefix("parent:"))
-    {
+    if let Some(p) = strip_prefix_ci(body, "path:").or_else(|| strip_prefix_ci(body, "parent:")) {
         let clean = p.trim_matches('"').to_ascii_lowercase();
         if !clean.is_empty() {
             return Some(Term::PathContains(clean));
         }
     }
 
-    if let Some(sz) = body.strip_prefix("size:")
+    if let Some(sz) = strip_prefix_ci(body, "size:")
         && let Some((min, max)) = parse_size_filter(sz)
     {
         return Some(Term::SizeRange { min, max });
     }
 
-    if let Some(dm) = body.strip_prefix("dm:") {
+    if let Some(dm) = strip_prefix_ci(body, "dm:") {
         let now = Utc::now().timestamp();
         let dm_low = dm.to_ascii_lowercase();
         if dm_low == "today" {
@@ -251,16 +274,21 @@ fn parse_term(body: &str) -> Option<Term> {
         }
     }
 
-    if let Some(fz) = body.strip_prefix("fz:").or_else(|| body.strip_prefix('~')) {
+    if let Some(fz) = strip_prefix_ci(body, "fz:").or_else(|| body.strip_prefix('~')) {
         let clean = fz.trim_matches('"').to_ascii_lowercase();
         if !clean.is_empty() {
             return Some(Term::Fuzzy(clean));
         }
     }
 
-    if body.len() >= 2 && body.starts_with('/') && body.ends_with('/') {
+    if body.len() > 2 && body.starts_with('/') && body.ends_with('/') {
         let pat = &body[1..body.len() - 1];
-        if let Ok(re) = Regex::new(&format!("(?i){pat}")) {
+        let full_pat = if case_sensitive {
+            pat.to_string()
+        } else {
+            format!("(?i){pat}")
+        };
+        if let Ok(re) = Regex::new(&full_pat) {
             return Some(Term::Regex(re));
         }
     }
@@ -281,21 +309,34 @@ fn parse_term(body: &str) -> Option<Term> {
 fn parse_size_filter(s: &str) -> Option<(Option<u64>, Option<u64>)> {
     let s = s.trim();
     if let Some((a, b)) = s.split_once("..") {
-        let min = if a.is_empty() { None } else { parse_bytes(a) };
-        let max = if b.is_empty() { None } else { parse_bytes(b) };
+        let a = a.trim();
+        let b = b.trim();
+        if a.is_empty() && b.is_empty() {
+            return None;
+        }
+        let min = if a.is_empty() {
+            None
+        } else {
+            Some(parse_bytes(a)?)
+        };
+        let max = if b.is_empty() {
+            None
+        } else {
+            Some(parse_bytes(b)?)
+        };
         return Some((min, max));
     }
     if let Some(rest) = s.strip_prefix(">=") {
-        return Some((parse_bytes(rest), None));
+        return Some((Some(parse_bytes(rest)?), None));
     }
     if let Some(rest) = s.strip_prefix('>') {
-        return Some((parse_bytes(rest).map(|v| v.saturating_add(1)), None));
+        return Some((Some(parse_bytes(rest)?.saturating_add(1)), None));
     }
     if let Some(rest) = s.strip_prefix("<=") {
-        return Some((None, parse_bytes(rest)));
+        return Some((None, Some(parse_bytes(rest)?)));
     }
     if let Some(rest) = s.strip_prefix('<') {
-        return Some((None, parse_bytes(rest).map(|v| v.saturating_sub(1))));
+        return Some((None, Some(parse_bytes(rest)?.saturating_sub(1))));
     }
     parse_bytes(s).map(|v| (Some(v), Some(v)))
 }
@@ -443,7 +484,7 @@ pub fn execute_query_sorted(
     }
 
     let content_files_only = query.content_query.is_some();
-    let eval_entry = |(idx, entry): (usize, &FileEntry)| -> Option<SearchHit> {
+    let eval_entry = |(idx, entry): (usize, &FileEntry), path_scratch: &mut String| -> Option<SearchHit> {
         if entry.flags.is_deleted() {
             return None;
         }
@@ -485,6 +526,7 @@ pub fn execute_query_sorted(
                     ext,
                     &clause.term,
                     query.case_sensitive,
+                    path_scratch,
                 );
                 let passed = if clause.negated { !m } else { m };
                 if !passed {
@@ -522,9 +564,19 @@ pub fn execute_query_sorted(
     };
 
     let mut all_hits: Vec<SearchHit> = if entries.len() > 8_192 {
-        entries.par_iter().enumerate().filter_map(eval_entry).collect()
+        entries
+            .par_iter()
+            .enumerate()
+            .map_init(String::new, |scratch, item| eval_entry(item, scratch))
+            .flatten()
+            .collect()
     } else {
-        entries.iter().enumerate().filter_map(eval_entry).collect()
+        let mut scratch = String::new();
+        entries
+            .iter()
+            .enumerate()
+            .filter_map(|item| eval_entry(item, &mut scratch))
+            .collect()
     };
 
     let total_matched = all_hits.len();
@@ -575,6 +627,7 @@ pub fn execute_query_sorted(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn eval_term(
     index: &FileIndex,
     id: FileId,
@@ -583,6 +636,7 @@ fn eval_term(
     ext: &str,
     term: &Term,
     case_sensitive: bool,
+    path_scratch: &mut String,
 ) -> (bool, i32, Option<(usize, usize)>) {
     match term {
         Term::Substring { raw, lower } => {
@@ -648,8 +702,8 @@ fn eval_term(
         Term::ModifiedAfter(ts) => (entry.modified_secs >= *ts, 20, None),
         Term::ModifiedBefore(ts) => (entry.modified_secs <= *ts, 20, None),
         Term::PathContains(needle) => {
-            let path = index.resolve_path(id).to_ascii_lowercase();
-            (path.contains(needle.as_str()), 30, None)
+            let ok = index.path_contains_lower(id, needle, path_scratch);
+            (ok, 30, None)
         }
         Term::OnlyFiles => (!entry.flags.is_dir(), 10, None),
         Term::OnlyFolders => (entry.flags.is_dir(), 10, None),
@@ -658,38 +712,40 @@ fn eval_term(
 }
 
 fn fuzzy_match(name: &str, needle_lower: &str) -> (bool, i32, Option<(usize, usize)>) {
-    let nb = needle_lower.as_bytes();
-    if nb.is_empty() {
+    let mut needle_chars = needle_lower.chars().peekable();
+    let Some(mut target) = needle_chars.next() else {
         return (true, 0, None);
-    }
-    let name_low = name.to_ascii_lowercase();
-    let hb = name_low.as_bytes();
+    };
 
-    let mut ni = 0usize;
     let mut score = 0i32;
-    let mut first_pos = None;
-    let mut last_pos = 0usize;
+    let mut first_byte = None;
+    let mut prev_char: Option<char> = None;
+    let mut prev_matched_idx: Option<usize> = None;
 
-    for (hi, &b) in hb.iter().enumerate() {
-        if b == nb[ni] {
-            if first_pos.is_none() {
-                first_pos = Some(hi);
+    for (char_idx, (byte_idx, ch)) in name.char_indices().enumerate() {
+        let ch_low = ch.to_ascii_lowercase();
+        if ch_low == target {
+            if first_byte.is_none() {
+                first_byte = Some(byte_idx);
             }
             // Consecutive match bonus + word boundary bonus
-            if hi == 0 || matches!(hb[hi - 1], b'_' | b'-' | b'.' | b' ') {
+            if char_idx == 0 || matches!(prev_char, Some('_' | '-' | '.' | ' ')) {
                 score += 20;
-            } else if hi == last_pos + 1 {
+            } else if prev_matched_idx == Some(char_idx - 1) {
                 score += 15;
             } else {
                 score += 4;
             }
-            last_pos = hi;
-            ni += 1;
-            if ni == nb.len() {
-                let range = first_pos.map(|s| (s, (last_pos + 1).min(name.len())));
+            prev_matched_idx = Some(char_idx);
+            let last_end_byte = byte_idx + ch.len_utf8();
+            if let Some(next_target) = needle_chars.next() {
+                target = next_target;
+            } else {
+                let range = first_byte.map(|s| (s, last_end_byte.min(name.len())));
                 return (true, score, range);
             }
         }
+        prev_char = Some(ch);
     }
 
     (false, 0, None)

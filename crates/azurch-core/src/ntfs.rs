@@ -166,6 +166,52 @@ mod imp {
         Ok(OwnedHandle(handle))
     }
 
+    fn flags_from_attrs(attrs: u32) -> u8 {
+        let mut flags = 0u8;
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+            flags |= EntryFlags::DIR;
+        }
+        if (attrs & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+            flags |= EntryFlags::HIDDEN;
+        }
+        if (attrs & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
+            flags |= EntryFlags::SYSTEM;
+        }
+        flags
+    }
+
+    /// Safely reads a `USN_RECORD_V2` and its UTF-16LE filename from an arbitrarily aligned byte buffer.
+    /// Returns `(record, filename, record_length)` or `None` if bounds/lengths are invalid.
+    fn parse_usn_record(buffer: &[u8], offset: usize) -> Option<(USN_RECORD_V2, String, usize)> {
+        let header_size = std::mem::size_of::<USN_RECORD_V2>();
+        let header_end = offset.checked_add(header_size)?;
+        if header_end > buffer.len() {
+            return None;
+        }
+        let rec = unsafe { std::ptr::read_unaligned(buffer.as_ptr().add(offset).cast::<USN_RECORD_V2>()) };
+        let rec_len = rec.RecordLength as usize;
+        if rec_len < header_size {
+            return None;
+        }
+        let rec_end = offset.checked_add(rec_len)?;
+        if rec_end > buffer.len() {
+            return None;
+        }
+        let name_len_bytes = rec.FileNameLength as usize;
+        let name_start = offset.checked_add(rec.FileNameOffset as usize)?;
+        let name_end = name_start.checked_add(name_len_bytes)?;
+        let name = if name_len_bytes > 0 && name_end <= rec_end {
+            let utf16: Vec<u16> = buffer[name_start..name_end]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            OsString::from_wide(&utf16).to_string_lossy().into_owned()
+        } else {
+            String::new()
+        };
+        Some((rec, name, rec_len))
+    }
+
     /// Indexes an entire NTFS volume by streaming its MFT via `FSCTL_ENUM_USN_DATA`.
     pub fn index_ntfs_volume(
         index: &Arc<RwLock<FileIndex>>,
@@ -209,6 +255,7 @@ mod imp {
 
         // Buffer for MFT enumeration (1 MB for high-throughput streaming)
         const BUF_SIZE: usize = 1024 * 1024;
+        const ERROR_HANDLE_EOF_CODE: i32 = 0x8007_0026_u32 as i32; // HRESULT_FROM_WIN32(ERROR_HANDLE_EOF)
         let mut buffer = vec![0u8; BUF_SIZE];
         let mut enum_data = MFT_ENUM_DATA_V0 {
             StartFileReferenceNumber: 0,
@@ -224,6 +271,7 @@ mod imp {
         }
 
         let mut records: Vec<RawRecord> = Vec::with_capacity(65_536);
+        let mut last_progress = 0usize;
 
         loop {
             let mut returned = 0u32;
@@ -240,7 +288,14 @@ mod imp {
                 )
             };
 
-            if res.is_err() || returned <= 8 {
+            if let Err(err) = res {
+                if err.code().0 == ERROR_HANDLE_EOF_CODE {
+                    break;
+                }
+                bail!("FSCTL_ENUM_USN_DATA failed on {}: {}", vol.root_path, err);
+            }
+            let returned_len = returned as usize;
+            if returned_len <= 8 || returned_len > buffer.len() {
                 break;
             }
 
@@ -248,51 +303,27 @@ mod imp {
             let next_frn = u64::from_le_bytes(buffer[0..8].try_into().unwrap());
             enum_data.StartFileReferenceNumber = next_frn;
 
+            let valid_buf = &buffer[..returned_len];
             let mut offset = 8usize;
-            while offset + std::mem::size_of::<USN_RECORD_V2>() <= returned as usize {
-                let rec = unsafe { &*(buffer.as_ptr().add(offset) as *const USN_RECORD_V2) };
-                if rec.RecordLength == 0 {
-                    break;
-                }
-
-                let name_len_bytes = rec.FileNameLength as usize;
-                let name_offset = offset + rec.FileNameOffset as usize;
-                if name_offset + name_len_bytes <= returned as usize && name_len_bytes > 0 {
-                    let utf16_slice = unsafe {
-                        std::slice::from_raw_parts(
-                            buffer.as_ptr().add(name_offset) as *const u16,
-                            name_len_bytes / 2,
-                        )
-                    };
-                    let name = OsString::from_wide(utf16_slice)
-                        .to_string_lossy()
-                        .into_owned();
-
-                    let mut flags = 0u8;
-                    if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                        flags |= EntryFlags::DIR;
-                    }
-                    if (rec.FileAttributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
-                        flags |= EntryFlags::HIDDEN;
-                    }
-                    if (rec.FileAttributes & FILE_ATTRIBUTE_SYSTEM.0) != 0 {
-                        flags |= EntryFlags::SYSTEM;
-                    }
-
+            while let Some((rec, name, rec_len)) = parse_usn_record(valid_buf, offset) {
+                if !name.is_empty() {
                     records.push(RawRecord {
                         frn: rec.FileReferenceNumber,
                         parent_frn: rec.ParentFileReferenceNumber,
                         name,
-                        flags,
+                        flags: flags_from_attrs(rec.FileAttributes),
                     });
                 }
-
-                offset += rec.RecordLength as usize;
+                match offset.checked_add(rec_len) {
+                    Some(next) if next > offset => offset = next,
+                    _ => break,
+                }
             }
 
             if let Some(tx) = events
-                && records.len() % 32_768 < 2_048
+                && records.len().saturating_sub(last_progress) >= 32_768
             {
+                last_progress = records.len();
                 let _ = tx.send(IndexEvent::ScanProgress {
                     root: vol.root_path.clone(),
                     count: records.len(),
@@ -397,57 +428,42 @@ mod imp {
                     None,
                 )
             };
-            if ok.is_err() || returned <= 8 {
+            let returned_len = returned as usize;
+            if ok.is_err() || returned_len <= 8 || returned_len > buffer.len() {
                 break;
             }
             let next_usn = i64::from_le_bytes(buffer[0..8].try_into().unwrap());
+            let valid_buf = &buffer[..returned_len];
             let mut offset = 8usize;
-            let mut idx = index.write();
-            while offset + std::mem::size_of::<USN_RECORD_V2>() <= returned as usize {
-                let rec = unsafe { &*(buffer.as_ptr().add(offset) as *const USN_RECORD_V2) };
-                if rec.RecordLength == 0 {
-                    break;
-                }
-                if (rec.Reason & USN_REASON_FILE_DELETE) != 0 {
-                    idx.mark_deleted(volume_idx, rec.FileReferenceNumber);
-                } else if (rec.Reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME)) != 0
-                {
-                    let name_len_bytes = rec.FileNameLength as usize;
-                    let name_offset = offset + rec.FileNameOffset as usize;
-                    if name_offset + name_len_bytes <= returned as usize && name_len_bytes > 0 {
-                        let utf16_slice = unsafe {
-                            std::slice::from_raw_parts(
-                                buffer.as_ptr().add(name_offset) as *const u16,
-                                name_len_bytes / 2,
-                            )
-                        };
-                        let name = OsString::from_wide(utf16_slice)
-                            .to_string_lossy()
-                            .into_owned();
+            {
+                let mut idx = index.write();
+                while let Some((rec, name, rec_len)) = parse_usn_record(valid_buf, offset) {
+                    if (rec.Reason & USN_REASON_FILE_DELETE) != 0 {
+                        idx.mark_deleted(volume_idx, rec.FileReferenceNumber);
+                    } else if (rec.Reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME))
+                        != 0
+                        && !name.is_empty()
+                    {
                         let parent_id = idx
                             .frn_map
                             .get(&(volume_idx, rec.ParentFileReferenceNumber))
                             .copied()
                             .unwrap_or(FileId::NONE);
-                        let mut flags = 0u8;
-                        if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                            flags |= EntryFlags::DIR;
-                        }
-                        if (rec.FileAttributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
-                            flags |= EntryFlags::HIDDEN;
-                        }
-                        idx.upsert(
+                        idx.upsert_preserving_stats(
                             volume_idx,
                             rec.FileReferenceNumber,
                             parent_id,
                             &name,
                             0,
                             0,
-                            flags,
+                            flags_from_attrs(rec.FileAttributes),
                         );
                     }
+                    match offset.checked_add(rec_len) {
+                        Some(next) if next > offset => offset = next,
+                        _ => break,
+                    }
                 }
-                offset += rec.RecordLength as usize;
             }
             if next_usn <= cursor {
                 break;
@@ -513,24 +529,26 @@ mod imp {
                         )
                     };
 
-                    if ok.is_err() || returned <= 8 {
+                    let returned_len = returned as usize;
+                    if ok.is_err() || returned_len <= 8 || returned_len > buffer.len() {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         continue;
                     }
 
                     let new_next_usn = i64::from_le_bytes(buffer[0..8].try_into().unwrap());
+                    if new_next_usn <= next_usn {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        continue;
+                    }
+
+                    let valid_buf = &buffer[..returned_len];
                     let mut offset = 8usize;
                     let mut any_change = false;
+                    let mut to_stat: Vec<(FileId, String)> = Vec::new();
 
                     {
                         let mut idx = index.write();
-                        while offset + std::mem::size_of::<USN_RECORD_V2>() <= returned as usize {
-                            let rec =
-                                unsafe { &*(buffer.as_ptr().add(offset) as *const USN_RECORD_V2) };
-                            if rec.RecordLength == 0 {
-                                break;
-                            }
-
+                        while let Some((rec, name, rec_len)) = parse_usn_record(valid_buf, offset) {
                             if (rec.Reason & USN_REASON_FILE_DELETE) != 0 {
                                 if idx.mark_deleted(volume_idx, rec.FileReferenceNumber) {
                                     any_change = true;
@@ -539,40 +557,20 @@ mod imp {
                                 & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME))
                                 != 0
                             {
-                                let name_len_bytes = rec.FileNameLength as usize;
-                                let name_offset = offset + rec.FileNameOffset as usize;
-                                if name_offset + name_len_bytes <= returned as usize
-                                    && name_len_bytes > 0
-                                {
-                                    let utf16_slice = unsafe {
-                                        std::slice::from_raw_parts(
-                                            buffer.as_ptr().add(name_offset) as *const u16,
-                                            name_len_bytes / 2,
-                                        )
-                                    };
-                                    let name = OsString::from_wide(utf16_slice)
-                                        .to_string_lossy()
-                                        .into_owned();
+                                if !name.is_empty() {
                                     let parent_id = idx
                                         .frn_map
                                         .get(&(volume_idx, rec.ParentFileReferenceNumber))
                                         .copied()
                                         .unwrap_or(FileId::NONE);
-                                    let mut flags = 0u8;
-                                    if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
-                                        flags |= EntryFlags::DIR;
-                                    }
-                                    if (rec.FileAttributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
-                                        flags |= EntryFlags::HIDDEN;
-                                    }
-                                    idx.upsert(
+                                    idx.upsert_preserving_stats(
                                         volume_idx,
                                         rec.FileReferenceNumber,
                                         parent_id,
                                         &name,
                                         0,
                                         0,
-                                        flags,
+                                        flags_from_attrs(rec.FileAttributes),
                                     );
                                     any_change = true;
                                 }
@@ -581,30 +579,47 @@ mod imp {
                                     | USN_REASON_DATA_OVERWRITE
                                     | USN_REASON_CLOSE))
                                 != 0
-                                && let Some(&id) = idx.frn_map.get(&(volume_idx, rec.FileReferenceNumber))
+                                && let Some(&id) =
+                                    idx.frn_map.get(&(volume_idx, rec.FileReferenceNumber))
                             {
-                                let full = idx.resolve_path(id);
-                                if let Ok(meta) = std::fs::metadata(&full) {
-                                    let sz = if meta.is_dir() { 0 } else { meta.len() };
-                                    let mt = meta
-                                        .modified()
-                                        .ok()
-                                        .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
-                                        .map(|d| d.as_secs() as i64)
-                                        .unwrap_or(0);
-                                    if let Some(e) = idx.entries.get_mut(id.0 as usize) {
-                                        e.size = sz;
-                                        e.modified_secs = mt;
-                                        any_change = true;
-                                    }
-                                }
+                                to_stat.push((id, idx.resolve_path(id)));
                             }
 
-                            offset += rec.RecordLength as usize;
+                            match offset.checked_add(rec_len) {
+                                Some(next) if next > offset => offset = next,
+                                _ => break,
+                            }
                         }
 
                         if let Some(v) = idx.volumes.get_mut(volume_idx as usize) {
                             v.next_usn = new_next_usn;
+                        }
+                    }
+
+                    // Perform disk metadata syscalls OUTSIDE the index write lock.
+                    if !to_stat.is_empty() {
+                        let mut updates: Vec<(FileId, u64, i64)> = Vec::with_capacity(to_stat.len());
+                        for (id, full) in to_stat {
+                            if let Ok(meta) = std::fs::metadata(&full) {
+                                let sz = if meta.is_dir() { 0 } else { meta.len() };
+                                let mt = meta
+                                    .modified()
+                                    .ok()
+                                    .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs() as i64)
+                                    .unwrap_or(0);
+                                updates.push((id, sz, mt));
+                            }
+                        }
+                        if !updates.is_empty() {
+                            let mut idx = index.write();
+                            for (id, sz, mt) in updates {
+                                if let Some(e) = idx.entries.get_mut(id.0 as usize) {
+                                    e.size = sz;
+                                    e.modified_secs = mt;
+                                    any_change = true;
+                                }
+                            }
                         }
                     }
 
