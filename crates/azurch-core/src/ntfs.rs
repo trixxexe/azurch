@@ -290,13 +290,13 @@ mod imp {
                 offset += rec.RecordLength as usize;
             }
 
-            if let Some(tx) = events {
-                if records.len() % 32_768 < 2_048 {
-                    let _ = tx.send(IndexEvent::ScanProgress {
-                        root: vol.root_path.clone(),
-                        count: records.len(),
-                    });
-                }
+            if let Some(tx) = events
+                && records.len() % 32_768 < 2_048
+            {
+                let _ = tx.send(IndexEvent::ScanProgress {
+                    root: vol.root_path.clone(),
+                    count: records.len(),
+                });
             }
         }
 
@@ -310,10 +310,10 @@ mod imp {
                 inserted_ids.push((id, r.parent_frn));
             }
             for (id, parent_frn) in inserted_ids {
-                if let Some(&parent_id) = idx.frn_map.get(&(volume_idx, parent_frn)) {
-                    if parent_id != id {
-                        idx.entries[id.0 as usize].parent = parent_id;
-                    }
+                if let Some(&parent_id) = idx.frn_map.get(&(volume_idx, parent_frn))
+                    && parent_id != id
+                {
+                    idx.entries[id.0 as usize].parent = parent_id;
                 }
             }
         }
@@ -581,22 +581,21 @@ mod imp {
                                     | USN_REASON_DATA_OVERWRITE
                                     | USN_REASON_CLOSE))
                                 != 0
+                                && let Some(&id) = idx.frn_map.get(&(volume_idx, rec.FileReferenceNumber))
                             {
-                                if let Some(&id) = idx.frn_map.get(&(volume_idx, rec.FileReferenceNumber)) {
-                                    let full = idx.resolve_path(id);
-                                    if let Ok(meta) = std::fs::metadata(&full) {
-                                        let sz = if meta.is_dir() { 0 } else { meta.len() };
-                                        let mt = meta
-                                            .modified()
-                                            .ok()
-                                            .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
-                                            .map(|d| d.as_secs() as i64)
-                                            .unwrap_or(0);
-                                        if let Some(e) = idx.entries.get_mut(id.0 as usize) {
-                                            e.size = sz;
-                                            e.modified_secs = mt;
-                                            any_change = true;
-                                        }
+                                let full = idx.resolve_path(id);
+                                if let Ok(meta) = std::fs::metadata(&full) {
+                                    let sz = if meta.is_dir() { 0 } else { meta.len() };
+                                    let mt = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or(0);
+                                    if let Some(e) = idx.entries.get_mut(id.0 as usize) {
+                                        e.size = sz;
+                                        e.modified_secs = mt;
+                                        any_change = true;
                                     }
                                 }
                             }

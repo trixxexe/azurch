@@ -149,8 +149,8 @@ impl FileIndex {
 
     fn push_name(&mut self, name: &str, is_dir: bool) -> (u32, u16, u16) {
         let offset = self.names_arena.len() as u32;
-        let truncated_len = name.len().min(u16::MAX as usize);
-        let safe_name = &name[..truncated_len];
+        let max_len = name.floor_char_boundary(u16::MAX as usize);
+        let safe_name = &name[..max_len];
         self.names_arena.push_str(safe_name);
         let len = safe_name.len() as u16;
 
@@ -170,6 +170,7 @@ impl FileIndex {
     }
 
     /// Inserts or updates a file entry by `(volume_idx, frn)`.
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert(
         &mut self,
         volume_idx: u16,
@@ -267,6 +268,9 @@ impl FileIndex {
             if !name.is_empty() {
                 parts.push(name);
             }
+            if entry.parent == current {
+                break;
+            }
             current = entry.parent;
             guard += 1;
         }
@@ -293,6 +297,32 @@ impl FileIndex {
             out.push_str(root);
         }
         out
+    }
+
+    /// Allocation-free check whether this entry or any ancestor directory name
+    /// matches one of the lowercase exclusion needles.
+    #[inline]
+    pub fn is_excluded(&self, id: FileId, exclusions_lower: &[String]) -> bool {
+        if exclusions_lower.is_empty() {
+            return false;
+        }
+        let mut current = id;
+        let mut guard = 0usize;
+        while !current.is_none() && (current.0 as usize) < self.entries.len() && guard < 128 {
+            let entry = &self.entries[current.0 as usize];
+            let name = self.entry_name(entry);
+            for ex in exclusions_lower {
+                if name.eq_ignore_ascii_case(ex) {
+                    return true;
+                }
+            }
+            if entry.parent == current {
+                break;
+            }
+            current = entry.parent;
+            guard += 1;
+        }
+        false
     }
 
     pub fn resolve(&self, id: FileId) -> Option<ResolvedEntry> {

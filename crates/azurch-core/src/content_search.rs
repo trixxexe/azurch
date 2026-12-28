@@ -54,7 +54,7 @@ pub fn search_file_contents(
             if found_total.load(Ordering::Relaxed) >= max_total_matches {
                 return None;
             }
-            if *size == 0 || *size > MAX_SCAN_FILE_BYTES {
+            if *size > MAX_SCAN_FILE_BYTES {
                 return None;
             }
             scanned.fetch_add(1, Ordering::Relaxed);
@@ -141,7 +141,8 @@ fn scan_single_file(
             if let Some(col) = finder.find(line_low.as_bytes()) {
                 let preview = line_str.trim_end_matches('\r').trim().to_string();
                 let clipped = if preview.len() > 220 {
-                    format!("{}...", &preview[..220])
+                    let end = preview.floor_char_boundary(220);
+                    format!("{}...", &preview[..end])
                 } else {
                     preview
                 };

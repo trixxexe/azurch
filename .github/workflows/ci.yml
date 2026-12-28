@@ -15,9 +15,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
-      - name: Run core tests
-        run: cargo test -p azurch-core
+      - name: Run clippy & core tests
+        run: |
+          cargo clippy -p azurch-core -p azurch-win32 --all-targets -- -D warnings
+          cargo test -p azurch-core
       - name: Build Windows release binary
         run: cargo build --release -p azurch-ui
       - name: Upload azurch.exe artifact
@@ -31,10 +35,15 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Install Linux GPUI dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan-dev
-      - name: Check workspace & run tests
-        run: cargo check --workspace && cargo test -p azurch-core
+      - name: Check workspace, clippy & run tests
+        run: |
+          cargo check --workspace
+          cargo clippy -p azurch-core -p azurch-win32 --all-targets -- -D warnings
+          cargo test -p azurch-core

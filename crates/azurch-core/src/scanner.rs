@@ -145,12 +145,20 @@ pub fn start_notify_watcher(
         match event.kind {
             EventKind::Create(_) | EventKind::Modify(_) => {
                 for path in &event.paths {
+                    let frn = hash_path_frn(&path.to_string_lossy());
+                    let Ok(meta) = std::fs::metadata(path) else {
+                        // Rename-from or already-deleted path
+                        if idx.mark_deleted(volume_idx, frn) {
+                            changed = true;
+                        }
+                        continue;
+                    };
                     if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                        let meta = std::fs::metadata(path).ok();
-                        let is_dir = meta.as_ref().map_or(false, |m| m.is_dir());
-                        let size = meta.as_ref().map_or(0, |m| if is_dir { 0 } else { m.len() });
+                        let is_dir = meta.is_dir();
+                        let size = if is_dir { 0 } else { meta.len() };
                         let mtime = meta
-                            .and_then(|m| m.modified().ok())
+                            .modified()
+                            .ok()
                             .and_then(|st| st.duration_since(UNIX_EPOCH).ok())
                             .map(|d| d.as_secs() as i64)
                             .unwrap_or(0);
@@ -165,8 +173,13 @@ pub fn start_notify_watcher(
                                 }
                             })
                             .unwrap_or(FileId::NONE);
-                        let frn = hash_path_frn(&path.to_string_lossy());
-                        let flags = if is_dir { EntryFlags::DIR } else { 0 };
+                        let mut flags = 0u8;
+                        if is_dir {
+                            flags |= EntryFlags::DIR;
+                        }
+                        if name.starts_with('.') {
+                            flags |= EntryFlags::HIDDEN;
+                        }
                         idx.upsert(volume_idx, frn, parent_id, name, size, mtime, flags);
                         changed = true;
                     }

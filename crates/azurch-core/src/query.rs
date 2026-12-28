@@ -69,6 +69,8 @@ pub struct ParsedQuery {
     pub content_query: Option<String>,
     pub case_sensitive: bool,
     pub preset: FilterPreset,
+    /// Directory/file names excluded across the entire path tree.
+    pub exclusions: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -88,6 +90,15 @@ pub struct SearchResponse {
 
 impl ParsedQuery {
     pub fn parse(input: &str, preset: FilterPreset, case_sensitive: bool) -> Self {
+        Self::parse_with_exclusions(input, preset, case_sensitive, Vec::new())
+    }
+
+    pub fn parse_with_exclusions(
+        input: &str,
+        preset: FilterPreset,
+        case_sensitive: bool,
+        exclusions: Vec<String>,
+    ) -> Self {
         let mut content_query: Option<String> = None;
         let mut or_groups: Vec<Vec<QueryClause>> = Vec::new();
         let mut current_and: Vec<QueryClause> = Vec::new();
@@ -130,11 +141,18 @@ impl ParsedQuery {
             or_groups.push(current_and);
         }
 
+        let normalized_exclusions = exclusions
+            .into_iter()
+            .map(|e| e.trim().to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect();
+
         Self {
             or_groups,
             content_query,
             case_sensitive,
             preset,
+            exclusions: normalized_exclusions,
         }
     }
 
@@ -142,6 +160,7 @@ impl ParsedQuery {
         self.or_groups.is_empty()
             && self.content_query.is_none()
             && self.preset == FilterPreset::All
+            && self.exclusions.is_empty()
     }
 }
 
@@ -208,10 +227,10 @@ fn parse_term(body: &str) -> Option<Term> {
         }
     }
 
-    if let Some(sz) = body.strip_prefix("size:") {
-        if let Some((min, max)) = parse_size_filter(sz) {
-            return Some(Term::SizeRange { min, max });
-        }
+    if let Some(sz) = body.strip_prefix("size:")
+        && let Some((min, max)) = parse_size_filter(sz)
+    {
+        return Some(Term::SizeRange { min, max });
     }
 
     if let Some(dm) = body.strip_prefix("dm:") {
@@ -221,14 +240,14 @@ fn parse_term(body: &str) -> Option<Term> {
             return Some(Term::ModifiedAfter(now - 86_400));
         } else if dm_low == "yesterday" {
             return Some(Term::ModifiedAfter(now - 2 * 86_400));
-        } else if let Some(days_str) = dm_low.strip_suffix('d') {
-            if let Ok(days) = days_str.parse::<i64>() {
-                return Some(Term::ModifiedAfter(now - days * 86_400));
-            }
-        } else if let Some(hours_str) = dm_low.strip_suffix('h') {
-            if let Ok(hours) = hours_str.parse::<i64>() {
-                return Some(Term::ModifiedAfter(now - hours * 3_600));
-            }
+        } else if let Some(days_str) = dm_low.strip_suffix('d')
+            && let Ok(days) = days_str.parse::<i64>()
+        {
+            return Some(Term::ModifiedAfter(now - days * 86_400));
+        } else if let Some(hours_str) = dm_low.strip_suffix('h')
+            && let Ok(hours) = hours_str.parse::<i64>()
+        {
+            return Some(Term::ModifiedAfter(now - hours * 3_600));
         }
     }
 
@@ -283,18 +302,27 @@ fn parse_size_filter(s: &str) -> Option<(Option<u64>, Option<u64>)> {
 
 fn parse_bytes(s: &str) -> Option<u64> {
     let s = s.trim().to_ascii_lowercase();
-    let (num_str, mult) = if let Some(n) = s.strip_suffix("gb") {
-        (n, 1024 * 1024 * 1024)
+    let (num_str, mult): (&str, f64) = if let Some(n) = s.strip_suffix("gb") {
+        (n, (1024u64 * 1024 * 1024) as f64)
     } else if let Some(n) = s.strip_suffix("mb") {
-        (n, 1024 * 1024)
+        (n, (1024u64 * 1024) as f64)
     } else if let Some(n) = s.strip_suffix("kb") {
-        (n, 1024)
+        (n, 1024.0)
     } else if let Some(n) = s.strip_suffix('b') {
-        (n, 1)
+        (n, 1.0)
     } else {
-        (s.as_str(), 1)
+        (s.as_str(), 1.0)
     };
-    num_str.trim().parse::<u64>().ok().map(|n| n * mult)
+    let val = num_str.trim().parse::<f64>().ok()?;
+    if !val.is_finite() || val < 0.0 {
+        return None;
+    }
+    let bytes = val * mult;
+    if bytes >= u64::MAX as f64 {
+        Some(u64::MAX)
+    } else {
+        Some(bytes.round() as u64)
+    }
 }
 
 #[inline]
@@ -386,7 +414,12 @@ pub fn execute_query_sorted(
     let start = Instant::now();
     let entries = &index.entries;
 
-    if query.or_groups.is_empty() && query.preset == FilterPreset::All && sort_col == SortColumn::Relevance {
+    if query.or_groups.is_empty()
+        && query.preset == FilterPreset::All
+        && query.exclusions.is_empty()
+        && query.content_query.is_none()
+        && sort_col == SortColumn::Relevance
+    {
         let mut hits = Vec::with_capacity(limit.min(entries.len()));
         for (idx, entry) in entries.iter().enumerate() {
             if entry.flags.is_deleted() {
@@ -409,8 +442,16 @@ pub fn execute_query_sorted(
         };
     }
 
+    let content_files_only = query.content_query.is_some();
     let eval_entry = |(idx, entry): (usize, &FileEntry)| -> Option<SearchHit> {
         if entry.flags.is_deleted() {
+            return None;
+        }
+        if content_files_only && entry.flags.is_dir() {
+            return None;
+        }
+        let id = FileId(idx as u32);
+        if index.is_excluded(id, &query.exclusions) {
             return None;
         }
         let ext = index.entry_ext(entry);
@@ -419,7 +460,7 @@ pub fn execute_query_sorted(
         }
         if query.or_groups.is_empty() {
             return Some(SearchHit {
-                id: FileId(idx as u32),
+                id,
                 score: 10,
                 match_ranges: Vec::new(),
             });
@@ -568,10 +609,20 @@ fn eval_term(
         }
         Term::Fuzzy(needle) => fuzzy_match(name, needle),
         Term::Exact { raw } => {
-            if let Some(pos) = memmem::find(name.as_bytes(), raw.as_bytes()) {
-                (true, 150, Some((pos, pos + raw.len())))
+            if case_sensitive {
+                if let Some(pos) = memmem::find(name.as_bytes(), raw.as_bytes()) {
+                    (true, 150, Some((pos, pos + raw.len())))
+                } else {
+                    (false, 0, None)
+                }
             } else {
-                (false, 0, None)
+                let name_low = name.to_ascii_lowercase();
+                let raw_low = raw.to_ascii_lowercase();
+                if let Some(pos) = memmem::find(name_low.as_bytes(), raw_low.as_bytes()) {
+                    (true, 150, Some((pos, pos + raw_low.len())))
+                } else {
+                    (false, 0, None)
+                }
             }
         }
         Term::Regex(re) => {
@@ -583,14 +634,15 @@ fn eval_term(
         }
         Term::Extension(exts) => {
             let ext_low = ext.to_ascii_lowercase();
-            let ok = exts.iter().any(|e| *e == ext_low);
+            let ok = exts.contains(&ext_low);
             (ok, if ok { 30 } else { 0 }, None)
         }
         Term::SizeRange { min, max } => {
             if entry.flags.is_dir() {
                 return (false, 0, None);
             }
-            let ok = min.map_or(true, |m| entry.size >= m) && max.map_or(true, |m| entry.size <= m);
+            let ok =
+                min.is_none_or(|m| entry.size >= m) && max.is_none_or(|m| entry.size <= m);
             (ok, 20, None)
         }
         Term::ModifiedAfter(ts) => (entry.modified_secs >= *ts, 20, None),

@@ -16,8 +16,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::fs::File;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -86,6 +87,7 @@ pub struct AzurchApp {
     tabs: Vec<SearchTab>,
     active_tab: usize,
     search_input: Entity<InputState>,
+    excl_input: Entity<InputState>,
     raw_query: String,
     preset: FilterPreset,
     folder_scope: Option<String>,
@@ -93,6 +95,7 @@ pub struct AzurchApp {
     sort_dir: SortDirection,
     show_suggest: bool,
     quick_look_open: bool,
+    startup_enabled: bool,
     results: Vec<ResultRow>,
     total_matched: usize,
     query_elapsed_us: u64,
@@ -130,6 +133,9 @@ impl AzurchApp {
             InputState::new(window, cx)
                 .placeholder("Search files, ext:rs, size:>10mb, dm:today, ~fuzzy, content:\"TODO\"...")
         });
+        let excl_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Add excluded folder/file name (e.g. dist)")
+        });
 
         let sub = cx.subscribe_in(
             &search_input,
@@ -141,7 +147,7 @@ impl AzurchApp {
                         this.page = Page::Search;
                     }
                     this.sync_active_tab();
-                    this.run_search(cx);
+                    this.run_search(true, cx);
                 }
             },
         );
@@ -155,6 +161,7 @@ impl AzurchApp {
         } else {
             0.0
         };
+        let startup_enabled = azurch_win32::is_startup_enabled();
 
         let mut app = Self {
             engine,
@@ -165,6 +172,7 @@ impl AzurchApp {
             tabs: vec![SearchTab::default()],
             active_tab: 0,
             search_input,
+            excl_input,
             raw_query: String::new(),
             preset: FilterPreset::All,
             folder_scope: None,
@@ -172,6 +180,7 @@ impl AzurchApp {
             sort_dir: SortDirection::Desc,
             show_suggest: false,
             quick_look_open: false,
+            startup_enabled,
             results: Vec::new(),
             total_matched: 0,
             query_elapsed_us: 0,
@@ -194,7 +203,7 @@ impl AzurchApp {
             _subscriptions: vec![sub],
         };
 
-        app.run_search(cx);
+        app.run_search(true, cx);
         app.spawn_event_poller(window, cx);
         app
     }
@@ -208,8 +217,9 @@ impl AzurchApp {
             tab.sort_dir = self.sort_dir;
             tab.title = if !self.raw_query.trim().is_empty() {
                 let t = self.raw_query.trim();
-                if t.len() > 18 {
-                    format!("{}…", &t[..17])
+                if t.chars().count() > 18 {
+                    let s: String = t.chars().take(17).collect();
+                    format!("{s}…")
                 } else {
                     t.to_string()
                 }
@@ -247,7 +257,7 @@ impl AzurchApp {
         self.search_input.update(cx, |s, cx| {
             s.set_value(tab.query, window, cx);
         });
-        self.run_search(cx);
+        self.run_search(true, cx);
     }
 
     fn new_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -322,7 +332,7 @@ impl AzurchApp {
                     }
 
                     if refresh {
-                        app.run_search(cx);
+                        app.run_search(false, cx);
                         cx.notify();
                     }
                 })
@@ -334,7 +344,15 @@ impl AzurchApp {
         .detach();
     }
 
-    fn effective_query_and_sort(&self) -> (String, FilterPreset, SortColumn, SortDirection) {
+    fn effective_query_and_sort(
+        &self,
+    ) -> (
+        String,
+        FilterPreset,
+        SortColumn,
+        SortDirection,
+        Vec<String>,
+    ) {
         let mut q = match self.page {
             Page::LargestFiles => "file: size:>1mb".to_string(),
             Page::RecentToday => "dm:today".to_string(),
@@ -347,63 +365,93 @@ impl AzurchApp {
             }
         }
 
-        if self.settings.exclude_noisy && !self.settings.exclude_patterns.is_empty() {
-            for pat in &self.settings.exclude_patterns {
-                if !q.contains(pat) {
-                    q.push_str(&format!(" !{pat}"));
-                }
-            }
-        }
+        let exclusions = if self.settings.exclude_noisy {
+            self.settings.exclude_patterns.clone()
+        } else {
+            Vec::new()
+        };
 
         match self.page {
-            Page::LargestFiles => (q, FilterPreset::Files, SortColumn::Size, SortDirection::Desc),
-            Page::RecentToday => (q, FilterPreset::All, SortColumn::Modified, SortDirection::Desc),
-            _ => (q, self.preset, self.sort_col, self.sort_dir),
+            Page::LargestFiles => (
+                q,
+                FilterPreset::Files,
+                SortColumn::Size,
+                SortDirection::Desc,
+                exclusions,
+            ),
+            Page::RecentToday => (
+                q,
+                FilterPreset::All,
+                SortColumn::Modified,
+                SortDirection::Desc,
+                exclusions,
+            ),
+            _ => (q, self.preset, self.sort_col, self.sort_dir, exclusions),
         }
     }
 
-    fn run_search(&mut self, cx: &mut Context<Self>) {
+    fn run_search(&mut self, reset_selection: bool, cx: &mut Context<Self>) {
         if self.page == Page::Pinned {
-            self.load_pinned_results(cx);
+            self.load_pinned_results(reset_selection, cx);
             return;
         }
 
-        let (q_str, preset, sort_col, sort_dir) = self.effective_query_and_sort();
-        let resp = self.engine.search_sorted(
+        let prev_selected_path = if !reset_selection {
+            self.selected_idx
+                .and_then(|i| self.results.get(i))
+                .map(|r| r.entry.full_path.clone())
+        } else {
+            None
+        };
+
+        let (q_str, preset, sort_col, sort_dir, exclusions) = self.effective_query_and_sort();
+        let resp = self.engine.search_with_exclusions(
             &q_str,
             preset,
             self.settings.case_sensitive,
             self.settings.max_results,
             sort_col,
             sort_dir,
+            exclusions,
         );
         self.total_matched = resp.total_matched;
         self.query_elapsed_us = resp.elapsed_us;
 
         let guard = self.engine.index.read();
-        let mut rows: Vec<ResultRow> = resp
+        let mut scored_rows: Vec<(i32, ResultRow)> = resp
             .hits
             .iter()
             .filter_map(|hit| {
-                guard.resolve(hit.id).map(|entry| ResultRow {
-                    entry,
-                    match_ranges: hit.match_ranges.clone(),
+                guard.resolve(hit.id).map(|entry| {
+                    let boost = if sort_col == SortColumn::Relevance {
+                        let f = self
+                            .settings
+                            .frecency
+                            .get(&entry.full_path)
+                            .copied()
+                            .unwrap_or(0);
+                        (f.min(6) * 25) as i32
+                    } else {
+                        0
+                    };
+                    (
+                        hit.score + boost,
+                        ResultRow {
+                            entry,
+                            match_ranges: hit.match_ranges.clone(),
+                        },
+                    )
                 })
             })
             .collect();
         drop(guard);
 
-        // Apply frecency boost on Relevance sort
         if sort_col == SortColumn::Relevance && !self.settings.frecency.is_empty() {
-            rows.sort_by(|a, b| {
-                let fa = self.settings.frecency.get(&a.entry.full_path).copied().unwrap_or(0);
-                let fb = self.settings.frecency.get(&b.entry.full_path).copied().unwrap_or(0);
-                fb.cmp(&fa)
-            });
+            scored_rows.sort_by(|a, b| b.0.cmp(&a.0));
         }
-        self.results = rows;
+        self.results = scored_rows.into_iter().map(|(_, r)| r).collect();
 
-        // Background-hydrate missing NTFS size/mtime for top visible hits
+        // Background-hydrate missing NTFS size/mtime for top visible hits without triggering a full re-search
         let unhydrated: Vec<_> = self
             .results
             .iter()
@@ -414,13 +462,21 @@ impl AzurchApp {
         if !unhydrated.is_empty() {
             let eng = Arc::clone(&self.engine);
             cx.spawn(async move |this, cx| {
-                let updated = cx
+                let updates = cx
                     .background_executor()
                     .spawn(async move { eng.hydrate_entries(&unhydrated) })
                     .await;
-                if updated > 0 {
+                if !updates.is_empty() {
                     let _ = this.update(cx, |app, cx| {
-                        app.run_search(cx);
+                        let map: HashMap<FileId, (u64, i64)> =
+                            updates.into_iter().map(|(id, s, m)| (id, (s, m))).collect();
+                        for row in &mut app.results {
+                            if let Some(&(sz, mt)) = map.get(&row.entry.id) {
+                                row.entry.size = sz;
+                                row.entry.modified_secs = mt;
+                            }
+                        }
+                        cx.notify();
                     });
                 }
             })
@@ -465,13 +521,23 @@ impl AzurchApp {
             self.preview_text = None;
             self.preview_sha256 = None;
             self.preview_locks = None;
+        } else if let Some(prev_path) = prev_selected_path {
+            if let Some(found_ix) = self
+                .results
+                .iter()
+                .position(|r| r.entry.full_path == prev_path)
+            {
+                self.selected_idx = Some(found_ix);
+            } else {
+                self.select_index(0, cx);
+            }
         } else {
             self.select_index(0, cx);
         }
         cx.notify();
     }
 
-    fn load_pinned_results(&mut self, cx: &mut Context<Self>) {
+    fn load_pinned_results(&mut self, reset_selection: bool, cx: &mut Context<Self>) {
         let mut rows = Vec::new();
         for p_str in &self.settings.pinned_paths {
             let p = PathBuf::from(p_str);
@@ -520,7 +586,7 @@ impl AzurchApp {
         self.results = rows;
         if self.results.is_empty() {
             self.selected_idx = None;
-        } else {
+        } else if reset_selection || self.selected_idx.is_none() {
             self.select_index(0, cx);
         }
         cx.notify();
@@ -565,7 +631,7 @@ impl AzurchApp {
             };
         }
         self.sync_active_tab();
-        self.run_search(cx);
+        self.run_search(true, cx);
     }
 
     fn toggle_preview(&mut self, cx: &mut Context<Self>) {
@@ -600,7 +666,7 @@ impl AzurchApp {
         self.show_suggest = false;
         self.page = Page::Search;
         self.sync_active_tab();
-        self.run_search(cx);
+        self.run_search(true, cx);
     }
 
     fn scope_to_selected_folder(&mut self, cx: &mut Context<Self>) {
@@ -615,7 +681,7 @@ impl AzurchApp {
                     self.folder_scope = Some(target);
                     self.page = Page::Search;
                     self.sync_active_tab();
-                    self.run_search(cx);
+                    self.run_search(true, cx);
                 }
             }
         }
@@ -625,14 +691,76 @@ impl AzurchApp {
         if let Some(idx) = self.selected_idx {
             if let Some(row) = self.results.get(idx) {
                 let path = row.entry.full_path.clone();
-                self.settings.toggle_pin(&path);
+                let pinned = self.settings.toggle_pin(&path);
                 self.settings.save();
+                self.status_note = if pinned {
+                    format!("Pinned {}", row.entry.name)
+                } else {
+                    format!("Unpinned {}", row.entry.name)
+                };
                 if self.page == Page::Pinned {
-                    self.load_pinned_results(cx);
+                    self.load_pinned_results(false, cx);
                 } else {
                     cx.notify();
                 }
             }
+        }
+    }
+
+    fn add_exclusion_from_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let val = self.excl_input.read(cx).value().trim().to_string();
+        if val.is_empty() {
+            return;
+        }
+        if !self
+            .settings
+            .exclude_patterns
+            .iter()
+            .any(|p| p.eq_ignore_ascii_case(&val))
+        {
+            self.settings.exclude_patterns.push(val);
+            self.settings.save();
+        }
+        self.excl_input.update(cx, |s, cx| {
+            s.set_value(String::new(), window, cx);
+        });
+        cx.notify();
+    }
+
+    fn remove_exclusion(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.settings.exclude_patterns.len() {
+            self.settings.exclude_patterns.remove(idx);
+            self.settings.save();
+            cx.notify();
+        }
+    }
+
+    fn export_results_csv(&mut self, cx: &mut Context<Self>) {
+        if self.results.is_empty() {
+            return;
+        }
+        let dir = dirs::desktop_dir()
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let out_path = dir.join(format!("azurch_export_{ts}.csv"));
+        if let Ok(mut f) = File::create(&out_path) {
+            let _ = writeln!(f, "name,path,extension,size_bytes,modified");
+            for row in &self.results {
+                let e = &row.entry;
+                let esc_name = e.name.replace('"', "\"\"");
+                let esc_path = e.full_path.replace('"', "\"\"");
+                let mtime = format_timestamp(e.modified_secs);
+                let _ = writeln!(
+                    f,
+                    "\"{esc_name}\",\"{esc_path}\",\"{}\",{},\"{mtime}\"",
+                    e.extension, e.size
+                );
+            }
+            let p_str = out_path.to_string_lossy().into_owned();
+            cx.write_to_clipboard(ClipboardItem::new_string(p_str.clone()));
+            self.status_note = format!("Exported {} rows -> {}", self.results.len(), p_str);
+            cx.notify();
         }
     }
 
@@ -742,21 +870,25 @@ impl AzurchApp {
                 let frn = row.entry.frn;
                 if azurch_win32::move_to_recycle_bin(&path).is_ok() {
                     self.engine.index.write().mark_deleted(vol_idx, frn);
-                    self.run_search(cx);
+                    self.status_note = format!("Moved {} to Trash", row.entry.name);
+                    self.run_search(false, cx);
                 }
             }
         }
     }
 
-    fn copy_selected_path(&self, cx: &mut Context<Self>) {
+    fn copy_selected_path(&mut self, cx: &mut Context<Self>) {
         if let Some(idx) = self.selected_idx {
             if let Some(row) = self.results.get(idx) {
                 cx.write_to_clipboard(ClipboardItem::new_string(row.entry.full_path.clone()));
+                self.status_note = format!("Copied path: {}", row.entry.name);
+                cx.notify();
             }
         }
     }
 
-    fn copy_all_visible_paths(&self, cx: &mut Context<Self>) {
+    fn copy_all_visible_paths(&mut self, cx: &mut Context<Self>) {
+        let count = self.results.len().min(500);
         let joined: String = self
             .results
             .iter()
@@ -766,6 +898,8 @@ impl AzurchApp {
             .join("\n");
         if !joined.is_empty() {
             cx.write_to_clipboard(ClipboardItem::new_string(joined));
+            self.status_note = format!("Copied {count} paths to clipboard");
+            cx.notify();
         }
     }
 
@@ -792,6 +926,10 @@ impl AzurchApp {
             self.toggle_preview(cx);
             return;
         }
+        if ctrl && key == "e" {
+            self.export_results_csv(cx);
+            return;
+        }
         if ctrl && shift && key == "c" {
             self.copy_all_visible_paths(cx);
             return;
@@ -805,6 +943,14 @@ impl AzurchApp {
                 } else if self.show_suggest {
                     self.show_suggest = false;
                     cx.notify();
+                } else if !self.raw_query.is_empty() && self.page == Page::Search {
+                    self.raw_query.clear();
+                    self.search_input.update(cx, |s, cx| {
+                        s.set_value(String::new(), window, cx);
+                        s.focus(window, cx);
+                    });
+                    self.sync_active_tab();
+                    self.run_search(true, cx);
                 }
             }
             "f3" => {
@@ -968,7 +1114,7 @@ impl AzurchApp {
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.settings.case_sensitive = !this.settings.case_sensitive;
                                 this.settings.save();
-                                this.run_search(cx);
+                                this.run_search(true, cx);
                             })),
                     )
                     .child(
@@ -979,6 +1125,15 @@ impl AzurchApp {
                             .label("Preview")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.toggle_preview(cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("export-btn")
+                            .xsmall()
+                            .ghost()
+                            .label("Export CSV")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.export_results_csv(cx);
                             })),
                     )
                     .child(
@@ -1100,7 +1255,7 @@ impl AzurchApp {
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.page = pg;
                         if pg != Page::Settings {
-                            this.run_search(cx);
+                            this.run_search(true, cx);
                         } else {
                             cx.notify();
                         }
@@ -1203,7 +1358,7 @@ impl AzurchApp {
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.folder_scope = None;
                                     this.sync_active_tab();
-                                    this.run_search(cx);
+                                    this.run_search(true, cx);
                                 })),
                         ),
                 )
@@ -1266,7 +1421,7 @@ impl AzurchApp {
                                                     });
                                                     this.show_suggest = false;
                                                     this.sync_active_tab();
-                                                    this.run_search(cx);
+                                                    this.run_search(true, cx);
                                                 }))
                                         },
                                     )),
@@ -1295,7 +1450,7 @@ impl AzurchApp {
                                                 this.view_mode = ViewMode::MediaGrid;
                                             }
                                             this.sync_active_tab();
-                                            this.run_search(cx);
+                                            this.run_search(true, cx);
                                         }))
                                 }),
                             ),
@@ -1305,11 +1460,11 @@ impl AzurchApp {
                                 .xsmall()
                                 .when(self.settings.exclude_noisy, |b| b.primary())
                                 .when(!self.settings.exclude_noisy, |b| b.ghost())
-                                .label("Hide .git/target")
+                                .label("Hide Excluded")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.settings.exclude_noisy = !this.settings.exclude_noisy;
                                     this.settings.save();
-                                    this.run_search(cx);
+                                    this.run_search(true, cx);
                                 })),
                         ),
                 )
@@ -1346,7 +1501,7 @@ impl AzurchApp {
                 .justify_center()
                 .text_sm()
                 .text_color(p.text_muted)
-                .child("No image files in current results. Try List view or Media preset.")
+                .child("No image files in current results. Switch to List view or select Media preset.")
                 .into_any_element();
         }
 
@@ -1822,13 +1977,28 @@ impl AzurchApp {
                                         )
                                     }),
                             )
-                            .children(self.content_matches.iter().take(6).map(|m| {
-                                div()
-                                    .text_xs()
-                                    .text_color(p.text_secondary)
-                                    .truncate()
-                                    .child(format!("L{}: {}", m.line_number, m.line_preview))
-                            })),
+                            .children(self.content_matches.iter().take(6).enumerate().map(
+                                |(mix, m)| {
+                                    let match_path = m.path.clone();
+                                    div()
+                                        .id(("cmatch", mix))
+                                        .text_xs()
+                                        .text_color(p.text_secondary)
+                                        .cursor_pointer()
+                                        .truncate()
+                                        .hover(|s| s.text_color(p.azure))
+                                        .on_click(cx.listener(move |this, _, _, cx| {
+                                            if let Some(pos) = this
+                                                .results
+                                                .iter()
+                                                .position(|r| r.entry.full_path == match_path)
+                                            {
+                                                this.select_index(pos, cx);
+                                            }
+                                        }))
+                                        .child(format!("L{}: {}", m.line_number, m.line_preview))
+                                },
+                            )),
                     )
                 })
                 .child(if is_img {
@@ -1942,14 +2112,36 @@ impl AzurchApp {
                                         ),
                                 )
                                 .child(
-                                    Button::new("ql-close")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Esc / Close")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.quick_look_open = false;
-                                            cx.notify();
-                                        })),
+                                    h_flex()
+                                        .gap_1p5()
+                                        .child(
+                                            Button::new("ql-open")
+                                                .xsmall()
+                                                .primary()
+                                                .label("Open")
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.open_selected();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ql-folder")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Folder")
+                                                .on_click(cx.listener(|this, _, _, _| {
+                                                    this.open_selected_folder();
+                                                })),
+                                        )
+                                        .child(
+                                            Button::new("ql-close")
+                                                .xsmall()
+                                                .ghost()
+                                                .label("Esc")
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    this.quick_look_open = false;
+                                                    cx.notify();
+                                                })),
+                                        ),
                                 ),
                         )
                         .child(if is_img {
@@ -1995,162 +2187,282 @@ impl AzurchApp {
     fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let scales = [80u32, 90, 100, 110, 125, 140];
+        let (active_count, mem_bytes, volumes) = self.engine.stats();
 
-        v_flex()
+        div()
+            .id("settings-scroll")
             .flex_1()
             .h_full()
-            .p_6()
-            .gap_5()
+            .overflow_y_scroll()
             .bg(p.bg_canvas)
             .child(
                 v_flex()
-                    .gap_1()
+                    .p_6()
+                    .gap_4()
                     .child(
-                        div()
-                            .text_lg()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_primary)
-                            .child("Appearance & Customizations"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_muted)
-                            .child(format!(
-                                "Saved automatically to {}",
-                                AzurchSettings::config_path().display()
-                            )),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(p.bg_panel)
-                    .border_1()
-                    .border_color(p.border)
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("Theme"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .flex_wrap()
-                            .children(ThemeKind::ALL.into_iter().enumerate().map(|(ix, kind)| {
-                                let active = self.settings.theme == kind;
-                                Button::new(("theme-btn", ix))
-                                    .small()
-                                    .when(active, |b| b.primary())
-                                    .when(!active, |b| b.ghost())
-                                    .label(kind.label())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_theme(kind, cx);
-                                    }))
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(p.bg_panel)
-                    .border_1()
-                    .border_color(p.border)
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("UI Scale & Row Density"),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().text_xs().text_color(p.text_secondary).child("Zoom:"))
-                            .children(scales.into_iter().enumerate().map(|(ix, sc)| {
-                                let active = self.settings.ui_scale == sc;
-                                Button::new(("scale-btn", ix))
-                                    .xsmall()
-                                    .when(active, |b| b.primary())
-                                    .when(!active, |b| b.ghost())
-                                    .label(format!("{sc}%"))
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.set_scale(sc, window, cx);
-                                    }))
-                            })),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().text_xs().text_color(p.text_secondary).child("Density:"))
-                            .children(RowDensity::ALL.into_iter().enumerate().map(|(ix, d)| {
-                                let active = self.settings.density == d;
-                                Button::new(("dens-btn", ix))
-                                    .xsmall()
-                                    .when(active, |b| b.primary())
-                                    .when(!active, |b| b.ghost())
-                                    .label(d.label())
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.set_density(d, cx);
-                                    }))
-                            })),
-                    ),
-            )
-            .child(
-                v_flex()
-                    .p_4()
-                    .rounded_lg()
-                    .bg(p.bg_panel)
-                    .border_1()
-                    .border_color(p.border)
-                    .gap_3()
-                    .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.text_primary)
-                            .child("Index, Exclusions & Cache"),
-                    )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(p.text_secondary)
-                            .child(format!(
-                                "Excluded patterns: {}",
-                                self.settings.exclude_patterns.join(", ")
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
+                        v_flex()
+                            .gap_1()
                             .child(
-                                Button::new("cfg-reindex")
-                                    .small()
-                                    .primary()
-                                    .label("Rebuild Index Now")
-                                    .on_click(cx.listener(|this, _, _, _| {
-                                        this.engine.start_indexing(Vec::new());
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Appearance & System Settings"),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child(format!(
+                                        "Persisted to {}",
+                                        AzurchSettings::config_path().display()
+                                    )),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(p.bg_panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Theme"),
+                            )
+                            .child(
+                                h_flex().gap_2().flex_wrap().children(
+                                    ThemeKind::ALL.into_iter().enumerate().map(|(ix, kind)| {
+                                        let active = self.settings.theme == kind;
+                                        Button::new(("theme-btn", ix))
+                                            .small()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .label(kind.label())
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.set_theme(kind, cx);
+                                            }))
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(p.bg_panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("UI Scale & Row Density"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child("Zoom:"),
+                                    )
+                                    .children(scales.into_iter().enumerate().map(|(ix, sc)| {
+                                        let active = self.settings.ui_scale == sc;
+                                        Button::new(("scale-btn", ix))
+                                            .xsmall()
+                                            .when(active, |b| b.primary())
+                                            .when(!active, |b| b.ghost())
+                                            .label(format!("{sc}%"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_scale(sc, window, cx);
+                                            }))
                                     })),
                             )
                             .child(
-                                Button::new("cfg-clear-hist")
-                                    .small()
-                                    .ghost()
-                                    .label("Clear Search History")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.recent_queries.clear();
-                                        this.settings.frecency.clear();
-                                        this.settings.save();
-                                        cx.notify();
-                                    })),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_secondary)
+                                            .child("Density:"),
+                                    )
+                                    .children(RowDensity::ALL.into_iter().enumerate().map(
+                                        |(ix, d)| {
+                                            let active = self.settings.density == d;
+                                            Button::new(("dens-btn", ix))
+                                                .xsmall()
+                                                .when(active, |b| b.primary())
+                                                .when(!active, |b| b.ghost())
+                                                .label(d.label())
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.set_density(d, cx);
+                                                }))
+                                        },
+                                    )),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(p.bg_panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .gap_3()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Exclusions (Path & Folder Names)"),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(div().flex_1().child(Input::new(&self.excl_input)))
+                                    .child(
+                                        Button::new("excl-add")
+                                            .small()
+                                            .primary()
+                                            .label("Add")
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.add_exclusion_from_input(window, cx);
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                h_flex().gap_1p5().flex_wrap().children(
+                                    self.settings.exclude_patterns.iter().enumerate().map(
+                                        |(ix, pat)| {
+                                            Button::new(("rm-excl", ix))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(format!("{pat}  ×"))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.remove_exclusion(ix, cx);
+                                                }))
+                                        },
+                                    ),
+                                ),
+                            ),
+                    )
+                    .child(
+                        v_flex()
+                            .p_4()
+                            .rounded_lg()
+                            .bg(p.bg_panel)
+                            .border_1()
+                            .border_color(p.border)
+                            .gap_2p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child(format!(
+                                        "Indexed Volumes ({active_count} items · {} RAM)",
+                                        format_bytes(mem_bytes as u64)
+                                    )),
+                            )
+                            .children(volumes.into_iter().map(|v| {
+                                h_flex()
+                                    .justify_between()
+                                    .p_2()
+                                    .rounded_md()
+                                    .bg(p.bg_elevated)
+                                    .text_xs()
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.text_primary)
+                                            .child(format!("{}  ({})", v.label, v.root_path)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_color(if v.is_ntfs {
+                                                p.emerald
+                                            } else {
+                                                p.azure
+                                            })
+                                            .child(if v.is_ntfs {
+                                                format!(
+                                                    "NTFS USN · {} items · JID 0x{:X}",
+                                                    v.entry_count, v.usn_journal_id
+                                                )
+                                            } else {
+                                                format!("FS Watch · {} items", v.entry_count)
+                                            }),
+                                    )
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .pt_1()
+                                    .child(
+                                        Button::new("cfg-startup")
+                                            .small()
+                                            .when(self.startup_enabled, |b| b.primary())
+                                            .when(!self.startup_enabled, |b| b.ghost())
+                                            .label(if self.startup_enabled {
+                                                "Windows Startup: ON"
+                                            } else {
+                                                "Windows Startup: OFF"
+                                            })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                let next = !this.startup_enabled;
+                                                if azurch_win32::set_startup_enabled(next).is_ok() {
+                                                    this.startup_enabled = next;
+                                                    cx.notify();
+                                                }
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cfg-reindex")
+                                            .small()
+                                            .primary()
+                                            .label("Rebuild Index Now")
+                                            .on_click(cx.listener(|this, _, _, _| {
+                                                this.engine.start_indexing(Vec::new());
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cfg-save-snap")
+                                            .small()
+                                            .ghost()
+                                            .label("Save Snapshot")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.engine.save_snapshot_now();
+                                                this.status_note =
+                                                    "Index snapshot saved".to_string();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        Button::new("cfg-clear-hist")
+                                            .small()
+                                            .ghost()
+                                            .label("Clear History")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.settings.recent_queries.clear();
+                                                this.settings.frecency.clear();
+                                                this.settings.save();
+                                                this.status_note =
+                                                    "Cleared search & frecency history".to_string();
+                                                cx.notify();
+                                            })),
+                                    ),
                             ),
                     ),
             )
@@ -2196,7 +2508,7 @@ impl AzurchApp {
             )
             .child(
                 div().child(
-                    "↑↓ Nav · Enter Open · F3 Quick Look · Ctrl+T Tab · Ctrl+Shift+C Copy All · Alt+Space Summon",
+                    "↑↓ Nav · Enter Open · F3 Quick Look · Ctrl+T Tab · Ctrl+E Export · Alt+Space Summon",
                 ),
             )
     }

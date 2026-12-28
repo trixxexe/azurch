@@ -222,15 +222,15 @@ mod imp {
     pub fn summon_azurch_window() {
         let title = to_wide("Azurch — Instant Azure Search");
         unsafe {
-            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
-                if !hwnd.0.is_null() {
-                    if IsIconic(hwnd).as_bool() {
-                        let _ = ShowWindow(hwnd, SW_RESTORE);
-                    } else {
-                        let _ = ShowWindow(hwnd, SW_SHOW);
-                    }
-                    let _ = SetForegroundWindow(hwnd);
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.0.is_null()
+            {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_SHOW);
                 }
+                let _ = SetForegroundWindow(hwnd);
             }
         }
     }
@@ -361,6 +361,57 @@ mod imp {
             })
             .ok();
     }
+
+    pub fn is_startup_enabled() -> bool {
+        use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ};
+        let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let val_name = to_wide("Azurch");
+        let mut hkey = Default::default();
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_READ, &mut hkey) };
+        if status.0 != 0 {
+            return false;
+        }
+        let exists = unsafe {
+            RegQueryValueExW(hkey, PCWSTR(val_name.as_ptr()), None, None, None, None).0 == 0
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        exists
+    }
+
+    pub fn set_startup_enabled(enable: bool) -> Result<()> {
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY_CURRENT_USER,
+            KEY_WRITE, REG_SZ,
+        };
+        let subkey = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+        let val_name = to_wide("Azurch");
+        let mut hkey = Default::default();
+        let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, PCWSTR(subkey.as_ptr()), Some(0), KEY_WRITE, &mut hkey) };
+        if status.0 != 0 {
+            anyhow::bail!("Failed to open Run registry key");
+        }
+        if enable {
+            let exe = std::env::current_exe()?;
+            let cmd = format!("\"{}\"", exe.display());
+            let wide_cmd = to_wide(&cmd);
+            let bytes = unsafe {
+                std::slice::from_raw_parts(wide_cmd.as_ptr() as *const u8, wide_cmd.len() * 2)
+            };
+            unsafe {
+                let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), Some(0), REG_SZ, Some(bytes));
+            }
+        } else {
+            unsafe {
+                let _ = RegDeleteValueW(hkey, PCWSTR(val_name.as_ptr()));
+            }
+        }
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
@@ -428,6 +479,14 @@ mod imp {
     }
 
     pub fn start_system_tray() {}
+
+    pub fn is_startup_enabled() -> bool {
+        false
+    }
+
+    pub fn set_startup_enabled(_enable: bool) -> Result<()> {
+        Ok(())
+    }
 }
 
 pub use imp::*;
