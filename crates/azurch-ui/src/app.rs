@@ -5,6 +5,8 @@ use azurch_core::index::ResolvedEntry;
 use azurch_core::query::{FilterPreset, SortColumn, SortDirection};
 use azurch_core::scanner::IndexEvent;
 use azurch_core::AzurchEngine;
+use azurch_win32::{HotkeyAction, LockingProcess};
+use crossbeam_channel::Receiver;
 use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
@@ -16,6 +18,7 @@ use gpui_kit::*;
 use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -32,13 +35,14 @@ struct ResultRow {
     match_ranges: Vec<(usize, usize)>,
 }
 
-const SYNTAX_HINTS: [(&str, &str); 8] = [
+const SYNTAX_HINTS: [(&str, &str); 9] = [
     ("ext:rs;toml", "Filter by file extensions"),
     ("size:>10mb", "Files larger than 10 MB"),
     ("dm:today", "Modified in the last 24h"),
     ("dm:7d", "Modified in the last 7 days"),
     ("path:src", "Match parent folder path"),
     ("content:\"TODO\"", "Parallel SIMD content search"),
+    ("~mainrs", "Fuzzy subsequence match"),
     ("folder:", "Only directories"),
     ("!/target/", "Exclude matching term"),
 ];
@@ -59,13 +63,20 @@ pub struct AzurchApp {
     query_elapsed_us: u64,
     content_matches: Vec<ContentMatch>,
     content_elapsed_ms: u64,
+    content_searching: bool,
+    content_search_gen: u64,
     selected_idx: Option<usize>,
     preview_text: Option<String>,
     preview_sha256: Option<String>,
+    preview_locks: Option<Vec<LockingProcess>>,
     preview_anim: PanelAnimator,
+    dragging_splitter: bool,
+    drag_start_x: f32,
+    drag_start_w: f32,
     indexing_active: bool,
     status_note: String,
     list_scroll: UniformListScrollHandle,
+    hotkey_rx: Receiver<HotkeyAction>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -73,6 +84,7 @@ impl AzurchApp {
     pub fn new(
         engine: Arc<AzurchEngine>,
         settings: AzurchSettings,
+        hotkey_rx: Receiver<HotkeyAction>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -81,7 +93,7 @@ impl AzurchApp {
 
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search files, ext:rs, size:>10mb, dm:today, content:\"TODO\"...")
+                .placeholder("Search files, ext:rs, size:>10mb, dm:today, ~fuzzy, content:\"TODO\"...")
         });
 
         let sub = cx.subscribe_in(
@@ -124,25 +136,33 @@ impl AzurchApp {
             query_elapsed_us: 0,
             content_matches: Vec::new(),
             content_elapsed_ms: 0,
+            content_searching: false,
+            content_search_gen: 0,
             selected_idx: None,
             preview_text: None,
             preview_sha256: None,
+            preview_locks: None,
             preview_anim: PanelAnimator::new(initial_preview_w),
+            dragging_splitter: false,
+            drag_start_x: 0.0,
+            drag_start_w: initial_preview_w,
             indexing_active: true,
             status_note: "Indexing...".to_string(),
             list_scroll: UniformListScrollHandle::new(),
+            hotkey_rx,
             _subscriptions: vec![sub],
         };
 
         app.run_search(cx);
-        app.spawn_event_poller(cx);
+        app.spawn_event_poller(window, cx);
         app
     }
 
-    fn spawn_event_poller(&self, cx: &mut Context<Self>) {
+    fn spawn_event_poller(&self, window: &Window, cx: &mut Context<Self>) {
+        let win_handle = window.window_handle();
         cx.spawn(async move |this, cx| loop {
             cx.background_executor()
-                .timer(Duration::from_millis(120))
+                .timer(Duration::from_millis(100))
                 .await;
             let keep_going = this
                 .update(cx, |app, cx| {
@@ -180,6 +200,19 @@ impl AzurchApp {
                             }
                         }
                     }
+
+                    let mut summoned = false;
+                    while app.hotkey_rx.try_recv().is_ok() {
+                        summoned = true;
+                    }
+                    if summoned {
+                        let _ = win_handle.update(cx, |_, window, cx| {
+                            app.search_input.update(cx, |s, cx| {
+                                s.focus(window, cx);
+                            });
+                        });
+                    }
+
                     if refresh {
                         app.run_search(cx);
                         cx.notify();
@@ -242,7 +275,35 @@ impl AzurchApp {
             .collect();
         drop(guard);
 
-        if let Some(ref cq) = resp.content_query {
+        // Background-hydrate missing NTFS size/mtime for top visible hits
+        let unhydrated: Vec<_> = self
+            .results
+            .iter()
+            .take(80)
+            .filter(|r| !r.entry.is_dir && r.entry.size == 0 && r.entry.modified_secs == 0)
+            .map(|r| r.entry.id)
+            .collect();
+        if !unhydrated.is_empty() {
+            let eng = Arc::clone(&self.engine);
+            cx.spawn(async move |this, cx| {
+                let updated = cx
+                    .background_executor()
+                    .spawn(async move { eng.hydrate_entries(&unhydrated) })
+                    .await;
+                if updated > 0 {
+                    let _ = this.update(cx, |app, cx| {
+                        app.run_search(cx);
+                    });
+                }
+            })
+            .detach();
+        }
+
+        // Async non-blocking parallel content search
+        self.content_search_gen = self.content_search_gen.wrapping_add(1);
+        let search_gen = self.content_search_gen;
+        if let Some(cq) = resp.content_query {
+            self.content_searching = true;
             let candidates: Vec<_> = self
                 .results
                 .iter()
@@ -250,18 +311,32 @@ impl AzurchApp {
                 .take(1500)
                 .map(|r| (r.entry.id, r.entry.full_path.clone(), r.entry.size))
                 .collect();
-            let cres = search_file_contents(&candidates, cq, 200, 5);
-            self.content_matches = cres.matches;
-            self.content_elapsed_ms = cres.elapsed_ms;
+            cx.spawn(async move |this, cx| {
+                let cres = cx
+                    .background_executor()
+                    .spawn(async move { search_file_contents(&candidates, &cq, 200, 5) })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    if app.content_search_gen == search_gen {
+                        app.content_matches = cres.matches;
+                        app.content_elapsed_ms = cres.elapsed_ms;
+                        app.content_searching = false;
+                        cx.notify();
+                    }
+                });
+            })
+            .detach();
         } else {
             self.content_matches.clear();
             self.content_elapsed_ms = 0;
+            self.content_searching = false;
         }
 
         if self.results.is_empty() {
             self.selected_idx = None;
             self.preview_text = None;
             self.preview_sha256 = None;
+            self.preview_locks = None;
         } else {
             self.select_index(0, cx);
         }
@@ -274,6 +349,7 @@ impl AzurchApp {
         }
         self.selected_idx = Some(idx);
         self.preview_sha256 = None;
+        self.preview_locks = None;
         self.list_scroll.scroll_to_item(idx, ScrollStrategy::Top);
 
         if self.settings.show_preview {
@@ -281,6 +357,8 @@ impl AzurchApp {
             if entry.is_dir {
                 self.preview_text =
                     Some("Directory — press Enter to open in Explorer / File Manager.".into());
+            } else if is_image_ext(&entry.extension) {
+                self.preview_text = None;
             } else {
                 self.preview_text = read_text_preview(&entry.full_path);
             }
@@ -390,6 +468,17 @@ impl AzurchApp {
         }
     }
 
+    fn check_selected_locks(&mut self, cx: &mut Context<Self>) {
+        let Some(idx) = self.selected_idx else {
+            return;
+        };
+        let Some(row) = self.results.get(idx) else {
+            return;
+        };
+        self.preview_locks = Some(azurch_win32::find_locking_processes(&row.entry.full_path));
+        cx.notify();
+    }
+
     fn open_selected(&mut self) {
         if !self.raw_query.trim().is_empty() {
             self.settings.push_recent_query(&self.raw_query);
@@ -410,10 +499,32 @@ impl AzurchApp {
         }
     }
 
+    fn open_selected_terminal(&self) {
+        if let Some(idx) = self.selected_idx {
+            if let Some(row) = self.results.get(idx) {
+                let _ = azurch_win32::open_in_terminal(&row.entry.full_path);
+            }
+        }
+    }
+
     fn show_selected_properties(&self) {
         if let Some(idx) = self.selected_idx {
             if let Some(row) = self.results.get(idx) {
                 let _ = azurch_win32::show_file_properties(&row.entry.full_path);
+            }
+        }
+    }
+
+    fn trash_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(idx) = self.selected_idx {
+            if let Some(row) = self.results.get(idx) {
+                let path = row.entry.full_path.clone();
+                let vol_idx = row.entry.volume_idx;
+                let frn = row.entry.frn;
+                if azurch_win32::move_to_recycle_bin(&path).is_ok() {
+                    self.engine.index.write().mark_deleted(vol_idx, frn);
+                    self.run_search(cx);
+                }
             }
         }
     }
@@ -487,7 +598,9 @@ impl AzurchApp {
             "toml" | "json" | "yaml" | "yml" => ("CFG", self.palette.violet),
             "md" | "txt" | "pdf" | "docx" => ("DOC", self.palette.azure),
             "zip" | "7z" | "tar" | "gz" | "rar" => ("ARC", self.palette.amber),
-            "png" | "jpg" | "jpeg" | "svg" | "webp" | "mp4" => ("MED", self.palette.violet),
+            "png" | "jpg" | "jpeg" | "svg" | "webp" | "mp4" | "gif" | "bmp" => {
+                ("MED", self.palette.violet)
+            }
             "exe" | "dll" | "msi" => ("BIN", self.palette.rose),
             "" => ("FILE", self.palette.text_muted),
             _ => ("FILE", self.palette.text_secondary),
@@ -979,6 +1092,36 @@ impl AzurchApp {
             })
     }
 
+    fn render_splitter(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        div()
+            .id("preview-splitter")
+            .w(px(5.0))
+            .h_full()
+            .cursor_col_resize()
+            .bg(if self.dragging_splitter {
+                p.azure
+            } else {
+                p.border
+            })
+            .hover(|s| s.bg(p.azure))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    if ev.click_count >= 2 {
+                        this.settings.preview_width = 380.0;
+                        this.preview_anim.animate_to(380.0);
+                        this.settings.save();
+                    } else {
+                        this.dragging_splitter = true;
+                        this.drag_start_x = f32::from(ev.position.x);
+                        this.drag_start_w = this.preview_anim.value;
+                    }
+                    cx.notify();
+                }),
+            )
+    }
+
     fn render_preview_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let selected = self.selected_idx.and_then(|i| self.results.get(i));
@@ -988,13 +1131,13 @@ impl AzurchApp {
             .w(px(width))
             .h_full()
             .bg(p.bg_panel)
-            .border_l_1()
-            .border_color(p.border)
             .p_3()
             .gap_3()
             .overflow_hidden()
             .when_some(selected, |el, row| {
                 let entry = &row.entry;
+                let is_img = !entry.is_dir && is_image_ext(&entry.extension);
+
                 el.child(
                     v_flex()
                         .gap_1()
@@ -1034,6 +1177,15 @@ impl AzurchApp {
                                 })),
                         )
                         .child(
+                            Button::new("act-term")
+                                .xsmall()
+                                .ghost()
+                                .label("Terminal")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.open_selected_terminal();
+                                })),
+                        )
+                        .child(
                             Button::new("act-copy")
                                 .xsmall()
                                 .ghost()
@@ -1052,12 +1204,30 @@ impl AzurchApp {
                                 })),
                         )
                         .child(
+                            Button::new("act-locks")
+                                .xsmall()
+                                .ghost()
+                                .label("Locks")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.check_selected_locks(cx);
+                                })),
+                        )
+                        .child(
                             Button::new("act-hash")
                                 .xsmall()
                                 .ghost()
                                 .label("SHA-256")
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.compute_selected_sha256(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("act-trash")
+                                .xsmall()
+                                .ghost()
+                                .label("Trash")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.trash_selected(cx);
                                 })),
                         ),
                 )
@@ -1081,7 +1251,38 @@ impl AzurchApp {
                             el.child(meta_row("SHA-256", &hash[..24], p))
                         }),
                 )
-                .when(!self.content_matches.is_empty(), |el| {
+                .when_some(self.preview_locks.as_ref(), |el, locks| {
+                    el.child(
+                        v_flex()
+                            .p_2()
+                            .rounded_md()
+                            .bg(p.bg_canvas)
+                            .border_1()
+                            .border_color(p.border)
+                            .gap_1()
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(if locks.is_empty() {
+                                        p.emerald
+                                    } else {
+                                        p.amber
+                                    })
+                                    .child(if locks.is_empty() {
+                                        "No active file locks detected".to_string()
+                                    } else {
+                                        format!("Locked by {} process(es):", locks.len())
+                                    }),
+                            )
+                            .children(locks.iter().take(5).map(|lp| {
+                                div()
+                                    .text_color(p.text_secondary)
+                                    .child(format!("• {} (PID {})", lp.name, lp.pid))
+                            })),
+                    )
+                })
+                .when(self.content_searching || !self.content_matches.is_empty(), |el| {
                     el.child(
                         v_flex()
                             .gap_1()
@@ -1095,11 +1296,15 @@ impl AzurchApp {
                                     .text_xs()
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(p.azure)
-                                    .child(format!(
-                                        "CONTENT MATCHES ({} in {}ms)",
-                                        self.content_matches.len(),
-                                        self.content_elapsed_ms
-                                    )),
+                                    .child(if self.content_searching {
+                                        "SEARCHING CONTENTS...".to_string()
+                                    } else {
+                                        format!(
+                                            "CONTENT MATCHES ({} in {}ms)",
+                                            self.content_matches.len(),
+                                            self.content_elapsed_ms
+                                        )
+                                    }),
                             )
                             .children(self.content_matches.iter().take(6).map(|m| {
                                 div()
@@ -1110,7 +1315,26 @@ impl AzurchApp {
                             })),
                     )
                 })
-                .child(
+                .child(if is_img {
+                    div()
+                        .flex_1()
+                        .p_2()
+                        .rounded_md()
+                        .bg(p.bg_canvas)
+                        .border_1()
+                        .border_color(p.border)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .overflow_hidden()
+                        .child(
+                            img(PathBuf::from(&entry.full_path))
+                                .max_w_full()
+                                .max_h(px(240.0))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                        .into_any_element()
+                } else {
                     div()
                         .flex_1()
                         .p_2p5()
@@ -1125,8 +1349,9 @@ impl AzurchApp {
                             self.preview_text
                                 .clone()
                                 .unwrap_or_else(|| "Binary or unreadable file.".to_string()),
-                        ),
-                )
+                        )
+                        .into_any_element()
+                })
             })
             .when(selected.is_none(), |el| {
                 el.child(
@@ -1349,6 +1574,25 @@ impl Render for AzurchApp {
             .bg(p.bg_canvas)
             .text_color(p.text_primary)
             .on_key_down(cx.listener(Self::on_key_down))
+            .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
+                if this.dragging_splitter {
+                    let delta = this.drag_start_x - f32::from(ev.position.x);
+                    let next_w = (this.drag_start_w + delta).clamp(260.0, 680.0);
+                    this.settings.preview_width = next_w;
+                    this.preview_anim = PanelAnimator::new(next_w);
+                    cx.notify();
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.dragging_splitter {
+                        this.dragging_splitter = false;
+                        this.settings.save();
+                        cx.notify();
+                    }
+                }),
+            )
             .child(self.render_header(cx))
             .child(
                 h_flex()
@@ -1371,7 +1615,8 @@ impl Render for AzurchApp {
                                     .overflow_hidden()
                                     .child(self.render_results_table(cx))
                                     .when(self.preview_anim.value > 1.0, |el| {
-                                        el.child(self.render_preview_pane(cx))
+                                        el.child(self.render_splitter(cx))
+                                            .child(self.render_preview_pane(cx))
                                     }),
                             )
                             .into_any_element()
@@ -1393,7 +1638,11 @@ fn render_highlighted_name(
         .font_weight(FontWeight::MEDIUM);
 
     if let Some(&(start, end)) = ranges.first() {
-        if start < end && end <= name.len() && name.is_char_boundary(start) && name.is_char_boundary(end) {
+        if start < end
+            && end <= name.len()
+            && name.is_char_boundary(start)
+            && name.is_char_boundary(end)
+        {
             let before = name[..start].to_string();
             let matched = name[start..end].to_string();
             let after = name[end..].to_string();
@@ -1412,6 +1661,13 @@ fn render_highlighted_name(
     }
 
     base.text_color(p.text_primary).child(name.to_string())
+}
+
+fn is_image_ext(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png" | "jpg" | "jpeg" | "webp" | "gif" | "bmp"
+    )
 }
 
 fn meta_row(label: &str, value: &str, p: AzurchPalette) -> impl IntoElement {

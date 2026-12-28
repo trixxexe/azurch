@@ -1,4 +1,5 @@
-//! Native Windows Shell, Global Hotkey, and System Tray integration for Azurch.
+//! Native Windows Shell, Global Hotkey, Single-Instance, Restart Manager (File Locks),
+//! and Terminal integration for Azurch.
 //! Provides clean cross-platform fallbacks so Azurch can also be developed & tested on Linux/macOS.
 
 use anyhow::Result;
@@ -9,20 +10,38 @@ pub enum HotkeyAction {
     ToggleWindow,
 }
 
+#[derive(Debug, Clone)]
+pub struct LockingProcess {
+    pub pid: u32,
+    pub name: String,
+    pub app_type: String,
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
     use std::ffi::OsString;
-    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
     use std::path::Path;
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::HWND;
+    use windows::core::{PCWSTR, PWSTR};
+    use windows::Win32::Foundation::{
+        CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, ERROR_MORE_DATA, HWND,
+    };
+    use windows::Win32::System::RestartManager::{
+        RmEndSession, RmGetList, RmRegisterResources, RmStartSession, CCH_RM_SESSION_KEY,
+        RM_PROCESS_INFO,
+    };
+    use windows::Win32::System::Threading::CreateMutexW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_NOREPEAT,
     };
-    use windows::Win32::UI::Shell::{ShellExecuteExW, ShellExecuteW, SHELLEXECUTEINFOW, SEE_MASK_INVOKEIDLIST};
+    use windows::Win32::UI::Shell::{
+        SHFileOperationW, ShellExecuteExW, ShellExecuteW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION,
+        FOF_NOERRORUI, FO_DELETE, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
+    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        GetMessageW, MSG, SW_SHOWNORMAL, WM_HOTKEY,
+        FindWindowW, GetMessageW, IsIconic, SetForegroundWindow, ShowWindow, MSG, SW_RESTORE,
+        SW_SHOW, SW_SHOWNORMAL, WM_HOTKEY,
     };
 
     const HOTKEY_ID_TOGGLE: i32 = 0x415A; // 'AZ'
@@ -68,6 +87,30 @@ mod imp {
         Ok(())
     }
 
+    pub fn open_in_terminal(path: &str) -> Result<()> {
+        let p = Path::new(path);
+        let dir = if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or(p)
+        };
+        let dir_str = dir.to_string_lossy();
+        let wt = to_wide("wt.exe");
+        let args = to_wide(&format!("-d \"{dir_str}\""));
+        let open = to_wide("open");
+        unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(open.as_ptr()),
+                PCWSTR(wt.as_ptr()),
+                PCWSTR(args.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
+        Ok(())
+    }
+
     pub fn show_file_properties(path: &str) -> Result<()> {
         let wide_path = to_wide(path);
         let verb = to_wide("properties");
@@ -86,11 +129,129 @@ mod imp {
         Ok(())
     }
 
-    pub fn open_parent_dir(path: &str) -> Result<()> {
-        if let Some(parent) = Path::new(path).parent() {
-            open_file(&parent.to_string_lossy())?;
+    pub fn move_to_recycle_bin(path: &str) -> Result<()> {
+        // SHFileOperationW requires double-null-terminated pFrom
+        let mut wide: Vec<u16> = OsString::from(path).encode_wide().collect();
+        wide.push(0);
+        wide.push(0);
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: HWND::default(),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI).0 as u16,
+            fAnyOperationsAborted: false.into(),
+            hNameMappings: std::ptr::null_mut(),
+            lpszProgressTitle: PCWSTR::null(),
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code != 0 {
+            anyhow::bail!("SHFileOperationW failed with code {code}");
         }
         Ok(())
+    }
+
+    /// Queries Windows Restart Manager to list processes currently locking `path` (Argus-style).
+    pub fn find_locking_processes(path: &str) -> Vec<LockingProcess> {
+        let mut session_handle: u32 = 0;
+        let mut session_key = [0u16; (CCH_RM_SESSION_KEY as usize) + 1];
+
+        let err = unsafe { RmStartSession(&mut session_handle, Some(0), PWSTR(session_key.as_mut_ptr())) };
+        if err.0 != 0 {
+            return Vec::new();
+        }
+
+        let wide_path = to_wide(path);
+        let resources = [PCWSTR(wide_path.as_ptr())];
+        let reg_err = unsafe {
+            RmRegisterResources(session_handle, Some(&resources), None, None)
+        };
+
+        let mut results = Vec::new();
+        if reg_err.0 == 0 {
+            let mut needed = 0u32;
+            let mut count = 0u32;
+            let mut reboot_reasons = 0u32;
+            let first = unsafe {
+                RmGetList(
+                    session_handle,
+                    &mut needed,
+                    &mut count,
+                    None,
+                    &mut reboot_reasons,
+                )
+            };
+            if first == ERROR_MORE_DATA && needed > 0 {
+                let mut infos = vec![RM_PROCESS_INFO::default(); needed as usize];
+                count = needed;
+                let second = unsafe {
+                    RmGetList(
+                        session_handle,
+                        &mut needed,
+                        &mut count,
+                        Some(infos.as_mut_ptr()),
+                        &mut reboot_reasons,
+                    )
+                };
+                if second.0 == 0 {
+                    for info in infos.into_iter().take(count as usize) {
+                        let end = info
+                            .strAppName
+                            .iter()
+                            .position(|&c| c == 0)
+                            .unwrap_or(info.strAppName.len());
+                        let name = OsString::from_wide(&info.strAppName[..end])
+                            .to_string_lossy()
+                            .into_owned();
+                        results.push(LockingProcess {
+                            pid: info.Process.dwProcessId,
+                            name,
+                            app_type: format!("{:?}", info.ApplicationType),
+                        });
+                    }
+                }
+            }
+        }
+
+        unsafe {
+            let _ = RmEndSession(session_handle);
+        }
+        results
+    }
+
+    pub fn summon_azurch_window() {
+        let title = to_wide("Azurch — Instant Azure Search");
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) {
+                if !hwnd.0.is_null() {
+                    if IsIconic(hwnd).as_bool() {
+                        let _ = ShowWindow(hwnd, SW_RESTORE);
+                    } else {
+                        let _ = ShowWindow(hwnd, SW_SHOW);
+                    }
+                    let _ = SetForegroundWindow(hwnd);
+                }
+            }
+        }
+    }
+
+    pub fn ensure_single_instance() -> bool {
+        let name = to_wide("Global\\AzurchSingleInstance_v1");
+        unsafe {
+            match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
+                Ok(handle) => {
+                    if GetLastError() == ERROR_ALREADY_EXISTS {
+                        let _ = CloseHandle(handle);
+                        summon_azurch_window();
+                        return false;
+                    }
+                    // Keep handle alive for process lifetime
+                    std::mem::forget(handle);
+                    true
+                }
+                Err(_) => true,
+            }
+        }
     }
 
     /// Registers `Alt + Space` global hotkey on a dedicated Win32 message thread.
@@ -107,6 +268,7 @@ mod imp {
                 let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     if msg.message == WM_HOTKEY && msg.wParam.0 as i32 == HOTKEY_ID_TOGGLE {
+                        summon_azurch_window();
                         let _ = tx.send(HotkeyAction::ToggleWindow);
                     }
                 }
@@ -140,12 +302,40 @@ mod imp {
         Ok(())
     }
 
+    pub fn open_in_terminal(path: &str) -> Result<()> {
+        let p = Path::new(path);
+        let dir = if p.is_dir() {
+            p
+        } else {
+            p.parent().unwrap_or(p)
+        };
+        let _ = Command::new("x-terminal-emulator")
+            .current_dir(dir)
+            .spawn()
+            .or_else(|_| Command::new("gnome-terminal").current_dir(dir).spawn());
+        Ok(())
+    }
+
     pub fn show_file_properties(path: &str) -> Result<()> {
         open_containing_folder(path)
     }
 
-    pub fn open_parent_dir(path: &str) -> Result<()> {
-        open_containing_folder(path)
+    pub fn move_to_recycle_bin(path: &str) -> Result<()> {
+        let status = Command::new("gio").args(["trash", path]).status();
+        if status.is_err() {
+            let _ = Command::new("trash-put").arg(path).status();
+        }
+        Ok(())
+    }
+
+    pub fn find_locking_processes(_path: &str) -> Vec<LockingProcess> {
+        Vec::new()
+    }
+
+    pub fn summon_azurch_window() {}
+
+    pub fn ensure_single_instance() -> bool {
+        true
     }
 
     pub fn start_global_hotkey_listener() -> Receiver<HotkeyAction> {

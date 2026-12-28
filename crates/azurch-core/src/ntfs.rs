@@ -449,6 +449,29 @@ mod imp {
                                     );
                                     any_change = true;
                                 }
+                            } else if (rec.Reason
+                                & (USN_REASON_DATA_EXTEND
+                                    | USN_REASON_DATA_OVERWRITE
+                                    | USN_REASON_CLOSE))
+                                != 0
+                            {
+                                if let Some(&id) = idx.frn_map.get(&(volume_idx, rec.FileReferenceNumber)) {
+                                    let full = idx.resolve_path(id);
+                                    if let Ok(meta) = std::fs::metadata(&full) {
+                                        let sz = if meta.is_dir() { 0 } else { meta.len() };
+                                        let mt = meta
+                                            .modified()
+                                            .ok()
+                                            .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                                            .map(|d| d.as_secs() as i64)
+                                            .unwrap_or(0);
+                                        if let Some(e) = idx.entries.get_mut(id.0 as usize) {
+                                            e.size = sz;
+                                            e.modified_secs = mt;
+                                            any_change = true;
+                                        }
+                                    }
+                                }
                             }
 
                             offset += rec.RecordLength as usize;

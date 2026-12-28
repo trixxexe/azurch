@@ -21,6 +21,10 @@ fn main() {
         )
         .init();
 
+    if !azurch_win32::ensure_single_instance() {
+        return;
+    }
+
     let loaded_settings = AzurchSettings::load();
     let custom_roots: Vec<PathBuf> = loaded_settings
         .custom_roots
@@ -32,7 +36,7 @@ fn main() {
     engine.start_indexing(custom_roots);
 
     // Start native Windows Alt+Space global hotkey listener (no-op on Linux/macOS)
-    let _hotkey_rx = azurch_win32::start_global_hotkey_listener();
+    let hotkey_rx = azurch_win32::start_global_hotkey_listener();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
@@ -40,6 +44,7 @@ fn main() {
             gpui_kit::init(cx);
             let engine_for_window = Arc::clone(&engine);
             let settings_for_window = loaded_settings.clone();
+            let hotkey_for_window = hotkey_rx.clone();
             let window_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
@@ -55,7 +60,15 @@ fn main() {
             };
 
             gpui_kit::open_window(window_opts, cx, move |window, cx| {
-                cx.new(|cx| AzurchApp::new(engine_for_window, settings_for_window, window, cx))
+                cx.new(|cx| {
+                    AzurchApp::new(
+                        engine_for_window,
+                        settings_for_window,
+                        hotkey_for_window,
+                        window,
+                        cx,
+                    )
+                })
             })
             .detach_and_log_err(cx);
         });

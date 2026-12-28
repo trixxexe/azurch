@@ -173,6 +173,55 @@ impl AzurchEngine {
             .collect()
     }
 
+    /// Hydrates missing `size` and `modified_secs` (common after raw NTFS MFT enumeration).
+    pub fn hydrate_entries(&self, ids: &[index::FileId]) -> usize {
+        let targets: Vec<(index::FileId, String)> = {
+            let guard = self.index.read();
+            ids.iter()
+                .filter_map(|&id| {
+                    let e = guard.entries.get(id.0 as usize)?;
+                    if !e.flags.is_deleted() && e.size == 0 && e.modified_secs == 0 {
+                        Some((id, guard.resolve_path(id)))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+
+        if targets.is_empty() {
+            return 0;
+        }
+
+        let mut updates: Vec<(index::FileId, u64, i64)> = Vec::with_capacity(targets.len());
+        for (id, path) in targets {
+            if let Ok(meta) = std::fs::metadata(&path) {
+                let sz = if meta.is_dir() { 0 } else { meta.len() };
+                let mt = meta
+                    .modified()
+                    .ok()
+                    .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                if sz > 0 || mt > 0 {
+                    updates.push((id, sz, mt));
+                }
+            }
+        }
+
+        let count = updates.len();
+        if count > 0 {
+            let mut guard = self.index.write();
+            for (id, sz, mt) in updates {
+                if let Some(e) = guard.entries.get_mut(id.0 as usize) {
+                    e.size = sz;
+                    e.modified_secs = mt;
+                }
+            }
+        }
+        count
+    }
+
     pub fn stats(&self) -> (usize, usize, Vec<index::VolumeInfo>) {
         let guard = self.index.read();
         (
@@ -237,6 +286,12 @@ mod tests {
         let res_or = execute_query(&idx, &q_or, 100);
         assert_eq!(res_or.total_matched, 1);
         assert_eq!(res_or.hits[0].id, main_id);
+
+        // Fuzzy filter
+        let q_fz = ParsedQuery::parse("~mnrs", FilterPreset::All, false);
+        let res_fz = execute_query(&idx, &q_fz, 100);
+        assert_eq!(res_fz.total_matched, 1);
+        assert_eq!(res_fz.hits[0].id, main_id);
 
         // Content search on a temp file
         let tmp = std::env::temp_dir().join("azurch_test_content.rs");

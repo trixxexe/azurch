@@ -1,0 +1,40 @@
+name: Azurch CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run core tests
+        run: cargo test -p azurch-core
+      - name: Build Windows release binary
+        run: cargo build --release -p azurch-ui
+      - name: Upload azurch.exe artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: azurch-windows-x86_64
+          path: target/release/azurch.exe
+
+  linux-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install Linux GPUI dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev libvulkan-dev
+      - name: Check workspace & run tests
+        run: cargo check --workspace && cargo test -p azurch-core

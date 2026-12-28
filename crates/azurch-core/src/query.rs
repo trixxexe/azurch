@@ -37,6 +37,7 @@ pub enum Term {
         raw: String,
         lower: String,
     },
+    Fuzzy(String),
     Exact {
         raw: String,
     },
@@ -228,6 +229,13 @@ fn parse_term(body: &str) -> Option<Term> {
             if let Ok(hours) = hours_str.parse::<i64>() {
                 return Some(Term::ModifiedAfter(now - hours * 3_600));
             }
+        }
+    }
+
+    if let Some(fz) = body.strip_prefix("fz:").or_else(|| body.strip_prefix('~')) {
+        let clean = fz.trim_matches('"').to_ascii_lowercase();
+        if !clean.is_empty() {
+            return Some(Term::Fuzzy(clean));
         }
     }
 
@@ -558,6 +566,7 @@ fn eval_term(
                 (false, 0, None)
             }
         }
+        Term::Fuzzy(needle) => fuzzy_match(name, needle),
         Term::Exact { raw } => {
             if let Some(pos) = memmem::find(name.as_bytes(), raw.as_bytes()) {
                 (true, 150, Some((pos, pos + raw.len())))
@@ -595,3 +604,42 @@ fn eval_term(
         Term::OnlyEmpty => (!entry.flags.is_dir() && entry.size == 0, 10, None),
     }
 }
+
+fn fuzzy_match(name: &str, needle_lower: &str) -> (bool, i32, Option<(usize, usize)>) {
+    let nb = needle_lower.as_bytes();
+    if nb.is_empty() {
+        return (true, 0, None);
+    }
+    let name_low = name.to_ascii_lowercase();
+    let hb = name_low.as_bytes();
+
+    let mut ni = 0usize;
+    let mut score = 0i32;
+    let mut first_pos = None;
+    let mut last_pos = 0usize;
+
+    for (hi, &b) in hb.iter().enumerate() {
+        if b == nb[ni] {
+            if first_pos.is_none() {
+                first_pos = Some(hi);
+            }
+            // Consecutive match bonus + word boundary bonus
+            if hi == 0 || matches!(hb[hi - 1], b'_' | b'-' | b'.' | b' ') {
+                score += 20;
+            } else if hi == last_pos + 1 {
+                score += 15;
+            } else {
+                score += 4;
+            }
+            last_pos = hi;
+            ni += 1;
+            if ni == nb.len() {
+                let range = first_pos.map(|s| (s, (last_pos + 1).min(name.len())));
+                return (true, score, range);
+            }
+        }
+    }
+
+    (false, 0, None)
+}
+
