@@ -3,15 +3,18 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod icons;
 mod settings;
 mod theme;
 
 use app::AzurchApp;
 use azurch_core::AzurchEngine;
 use gpui_kit::*;
+use icons::AzurchAssets;
 use settings::AzurchSettings;
 use std::path::PathBuf;
 use std::sync::Arc;
+use theme::AzurchPalette;
 
 fn main() {
     tracing_subscriber::fmt()
@@ -35,14 +38,14 @@ fn main() {
     let engine = Arc::new(AzurchEngine::new());
     engine.start_indexing(custom_roots);
 
-    // Start native Windows Alt+Space global hotkey listener & system tray (no-op on Linux/macOS)
     let hotkey_rx = azurch_win32::start_global_hotkey_listener();
     azurch_win32::start_system_tray();
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(AzurchAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            let initial_palette = AzurchPalette::for_theme(loaded_settings.theme);
             let engine_for_window = Arc::clone(&engine);
             let settings_for_window = loaded_settings.clone();
             let hotkey_for_window = hotkey_rx.clone();
@@ -53,7 +56,7 @@ fn main() {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Azurch — Instant Azure Search".into()),
+                    title: Some("Azurch".into()),
                     appears_transparent: false,
                     ..Default::default()
                 }),
@@ -61,6 +64,7 @@ fn main() {
             };
 
             gpui_kit::open_window(window_opts, cx, move |window, cx| {
+                initial_palette.sync_platform(Some(window), cx);
                 cx.new(|cx| {
                     AzurchApp::new(
                         engine_for_window,

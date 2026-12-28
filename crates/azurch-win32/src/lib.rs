@@ -227,8 +227,36 @@ mod imp {
         results
     }
 
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(
+            hwnd: HWND,
+            dw_attribute: u32,
+            pv_attribute: *const std::ffi::c_void,
+            cb_attribute: u32,
+        ) -> i32;
+    }
+
+    pub fn set_window_dark_mode(dark: bool) {
+        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+        let title = to_wide("Azurch");
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.0.is_null()
+            {
+                let value: i32 = if dark { 1 } else { 0 };
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_USE_IMMERSIVE_DARK_MODE,
+                    (&value as *const i32).cast(),
+                    std::mem::size_of::<i32>() as u32,
+                );
+            }
+        }
+    }
+
     pub fn summon_azurch_window() {
-        let title = to_wide("Azurch — Instant Azure Search");
+        let title = to_wide("Azurch");
         unsafe {
             if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
                 && !hwnd.0.is_null()
@@ -495,6 +523,8 @@ mod imp {
     pub fn find_locking_processes(_path: &str) -> Vec<LockingProcess> {
         Vec::new()
     }
+
+    pub fn set_window_dark_mode(_dark: bool) {}
 
     pub fn summon_azurch_window() {}
 

@@ -1,22 +1,22 @@
 use crate::settings::ThemeKind;
-use gpui_kit::{rgb, rgba, Hsla};
+use gpui_kit::component::theme::{Theme, ThemeMode};
+use gpui_kit::{rgb, rgba, App, Hsla, Window};
 use std::time::{Duration, Instant};
 
-/// Argus-inspired multi-theme palette with Fluent layered surfaces.
+/// Flat, native-density palette with ultra-low-contrast 1px hairlines.
 #[derive(Clone, Copy)]
 pub struct AzurchPalette {
+    pub is_dark: bool,
     pub bg_canvas: Hsla,
     pub bg_panel: Hsla,
     pub bg_elevated: Hsla,
     pub bg_row_hover: Hsla,
     pub bg_row_selected: Hsla,
     pub border: Hsla,
-    pub azure: Hsla,
-    pub azure_soft: Hsla,
-    pub emerald: Hsla,
-    pub amber: Hsla,
-    pub violet: Hsla,
-    pub rose: Hsla,
+    pub accent: Hsla,
+    pub accent_soft: Hsla,
+    pub status_ok: Hsla,
+    pub status_warn: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
     pub text_muted: Hsla,
@@ -32,78 +32,104 @@ impl AzurchPalette {
     pub fn for_theme(kind: ThemeKind) -> Self {
         match kind {
             ThemeKind::AzureDark => Self {
-                bg_canvas: rgb(0x0A0E17).into(),
-                bg_panel: rgb(0x111827).into(),
-                bg_elevated: rgb(0x172033).into(),
-                bg_row_hover: rgb(0x1B263B).into(),
-                bg_row_selected: rgba(0x0284C738).into(),
-                border: rgb(0x1E293B).into(),
-                azure: rgb(0x38BDF8).into(),
-                azure_soft: rgba(0x38BDF824).into(),
-                emerald: rgb(0x34D399).into(),
-                amber: rgb(0xFBBF24).into(),
-                violet: rgb(0xA78BFA).into(),
-                rose: rgb(0xFB7185).into(),
-                text_primary: rgb(0xF1F5F9).into(),
-                text_secondary: rgb(0x94A3B8).into(),
-                text_muted: rgb(0x64748B).into(),
+                is_dark: true,
+                bg_canvas: rgb(0x0E1014).into(),
+                bg_panel: rgb(0x13161C).into(),
+                bg_elevated: rgb(0x1A1E26).into(),
+                bg_row_hover: rgba(0xFFFFFF0A).into(),
+                bg_row_selected: rgba(0x38BDF81A).into(),
+                border: rgba(0xFFFFFF12).into(), // ~7% white hairline
+                accent: rgb(0x60A5FA).into(),
+                accent_soft: rgba(0x60A5FA1F).into(),
+                status_ok: rgb(0x4ADE80).into(),
+                status_warn: rgb(0xFBBF24).into(),
+                text_primary: rgb(0xE8ECF2).into(),
+                text_secondary: rgba(0xE8ECF2B3).into(), // ~70%
+                text_muted: rgba(0xE8ECF273).into(),     // ~45%
             },
             ThemeKind::Obsidian => Self {
-                bg_canvas: rgb(0x09090B).into(),
+                is_dark: true,
+                bg_canvas: rgb(0x0C0C0E).into(),
                 bg_panel: rgb(0x111114).into(),
-                bg_elevated: rgb(0x18181B).into(),
-                bg_row_hover: rgb(0x202026).into(),
-                bg_row_selected: rgba(0x0EA5E932).into(),
-                border: rgb(0x27272A).into(),
-                azure: rgb(0x60A5FA).into(),
-                azure_soft: rgba(0x60A5FA24).into(),
-                emerald: rgb(0x4ADE80).into(),
-                amber: rgb(0xFACC15).into(),
-                violet: rgb(0xC084FC).into(),
-                rose: rgb(0xF43F5E).into(),
-                text_primary: rgb(0xFAFAFA).into(),
-                text_secondary: rgb(0xA1A1AA).into(),
-                text_muted: rgb(0x71717A).into(),
+                bg_elevated: rgb(0x18181C).into(),
+                bg_row_hover: rgba(0xFFFFFF0A).into(),
+                bg_row_selected: rgba(0xFFFFFF14).into(),
+                border: rgba(0xFFFFFF12).into(),
+                accent: rgb(0x93C5FD).into(),
+                accent_soft: rgba(0x93C5FD1C).into(),
+                status_ok: rgb(0x4ADE80).into(),
+                status_warn: rgb(0xFBBF24).into(),
+                text_primary: rgb(0xECECEF).into(),
+                text_secondary: rgba(0xECECEFB3).into(),
+                text_muted: rgba(0xECECEF73).into(),
             },
             ThemeKind::Nord => Self {
+                is_dark: true,
                 bg_canvas: rgb(0x242933).into(),
-                bg_panel: rgb(0x2E3440).into(),
-                bg_elevated: rgb(0x3B4252).into(),
-                bg_row_hover: rgb(0x434C5E).into(),
-                bg_row_selected: rgba(0x88C0D036).into(),
-                border: rgb(0x4C566A).into(),
-                azure: rgb(0x88C0D0).into(),
-                azure_soft: rgba(0x88C0D028).into(),
-                emerald: rgb(0xA3BE8C).into(),
-                amber: rgb(0xEBCB8B).into(),
-                violet: rgb(0xB48EAD).into(),
-                rose: rgb(0xBF616A).into(),
+                bg_panel: rgb(0x2B303C).into(),
+                bg_elevated: rgb(0x333947).into(),
+                bg_row_hover: rgba(0xFFFFFF0A).into(),
+                bg_row_selected: rgba(0x88C0D022).into(),
+                border: rgba(0xFFFFFF14).into(),
+                accent: rgb(0x88C0D0).into(),
+                accent_soft: rgba(0x88C0D01F).into(),
+                status_ok: rgb(0xA3BE8C).into(),
+                status_warn: rgb(0xEBCB8B).into(),
                 text_primary: rgb(0xECEFF4).into(),
-                text_secondary: rgb(0xD8DEE9).into(),
-                text_muted: rgb(0x9AA5B8).into(),
+                text_secondary: rgba(0xECEFF4B3).into(),
+                text_muted: rgba(0xECEFF47A).into(),
             },
             ThemeKind::FluentLight => Self {
-                bg_canvas: rgb(0xF8FAFC).into(),
+                is_dark: false,
+                bg_canvas: rgb(0xF6F7F9).into(),
                 bg_panel: rgb(0xFFFFFF).into(),
-                bg_elevated: rgb(0xF1F5F9).into(),
-                bg_row_hover: rgb(0xE2E8F0).into(),
-                bg_row_selected: rgba(0x0284C722).into(),
-                border: rgb(0xCBD5E1).into(),
-                azure: rgb(0x0284C7).into(),
-                azure_soft: rgba(0x0284C71C).into(),
-                emerald: rgb(0x059669).into(),
-                amber: rgb(0xD97706).into(),
-                violet: rgb(0x7C3AED).into(),
-                rose: rgb(0xE11D48).into(),
-                text_primary: rgb(0x0F172A).into(),
-                text_secondary: rgb(0x475569).into(),
-                text_muted: rgb(0x64748B).into(),
+                bg_elevated: rgb(0xEDEFF3).into(),
+                bg_row_hover: rgba(0x0000000A).into(),
+                bg_row_selected: rgba(0x0284C718).into(),
+                border: rgba(0x00000014).into(), // ~8% black hairline
+                accent: rgb(0x0369A1).into(),
+                accent_soft: rgba(0x0369A11A).into(),
+                status_ok: rgb(0x15803D).into(),
+                status_warn: rgb(0xB45309).into(),
+                text_primary: rgb(0x111827).into(),
+                text_secondary: rgba(0x111827B3).into(),
+                text_muted: rgba(0x11182773).into(),
             },
         }
     }
+
+    /// Synchronizes GPUI Kit's internal widget theme (inputs, scrollbars, carets)
+    /// and the native Windows DWM titlebar with the active palette.
+    pub fn sync_platform(&self, window: Option<&mut Window>, cx: &mut App) {
+        let mode = if self.is_dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+        Theme::change(mode, window, cx);
+        let t = Theme::global_mut(cx);
+        t.background = self.bg_canvas;
+        t.foreground = self.text_primary;
+        t.muted_foreground = self.text_muted;
+        t.border = self.border;
+        t.input = self.border;
+        t.ring = self.border;
+        t.caret = self.text_primary;
+        t.scrollbar_thumb = if self.is_dark {
+            rgba(0xFFFFFF24).into()
+        } else {
+            rgba(0x00000024).into()
+        };
+        t.scrollbar_thumb_hover = if self.is_dark {
+            rgba(0xFFFFFF40).into()
+        } else {
+            rgba(0x00000040).into()
+        };
+        azurch_win32::set_window_dark_mode(self.is_dark);
+    }
 }
 
-/// Argus-style 167ms cubic ease-out animator for smooth panel transitions.
+/// 167ms cubic ease-out animator for smooth preview pane transitions.
 #[derive(Clone, Copy)]
 pub struct PanelAnimator {
     pub value: f32,
@@ -147,7 +173,6 @@ impl PanelAnimator {
             return false;
         }
         let t = (elapsed.as_secs_f32() / ANIM_DURATION.as_secs_f32()).clamp(0.0, 1.0);
-        // Cubic ease-out
         let eased = 1.0 - (1.0 - t).powi(3);
         self.value = self.from + (self.to - self.from) * eased;
         true

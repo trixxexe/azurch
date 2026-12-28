@@ -1,3 +1,4 @@
+use crate::icons::d2_icon;
 use crate::settings::{AzurchSettings, RowDensity, ThemeKind};
 use crate::theme::{format_bytes, format_timestamp, AzurchPalette, PanelAnimator};
 use azurch_core::content_search::{search_file_contents, ContentMatch};
@@ -8,10 +9,9 @@ use azurch_core::AzurchEngine;
 use azurch_win32::{HotkeyAction, LockingProcess};
 use crossbeam_channel::Receiver;
 use gpui_kit::component::{
-    button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    v_flex, Sizable as _,
+    v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -67,15 +67,15 @@ struct ResultRow {
 }
 
 const SYNTAX_HINTS: [(&str, &str); 9] = [
-    ("ext:rs;toml", "Filter by file extensions"),
-    ("size:>10mb", "Files larger than 10 MB"),
-    ("dm:today", "Modified in the last 24h"),
-    ("dm:7d", "Modified in the last 7 days"),
-    ("path:src", "Match parent folder path"),
-    ("content:\"TODO\"", "Parallel SIMD content search"),
-    ("~mainrs", "Fuzzy subsequence match"),
-    ("folder:", "Only directories"),
-    ("!/target/", "Exclude matching term"),
+    ("ext:rs;toml", "Extensions"),
+    ("size:>10mb", "Size"),
+    ("dm:today", "24h"),
+    ("dm:7d", "7 days"),
+    ("path:src", "Parent path"),
+    ("content:\"TODO\"", "Content"),
+    ("~mainrs", "Fuzzy"),
+    ("folder:", "Folders"),
+    ("!/target/", "Exclude"),
 ];
 
 pub struct AzurchApp {
@@ -133,10 +133,10 @@ impl AzurchApp {
 
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search files, ext:rs, size:>10mb, dm:today, ~fuzzy, content:\"TODO\"...")
+                .placeholder("Search files, ext:rs, size:>10mb, dm:today, content:\"text\"...")
         });
         let excl_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Add excluded folder/file name (e.g. dist)")
+            InputState::new(window, cx).placeholder("Folder or file name")
         });
 
         let sub = cx.subscribe_in(
@@ -670,8 +670,7 @@ impl AzurchApp {
         if self.settings.show_preview || self.quick_look_open {
             let entry = &self.results[idx].entry;
             if entry.is_dir {
-                self.preview_text =
-                    Some("Directory — press Enter to open in Explorer / File Manager.".into());
+                self.preview_text = Some("Directory".into());
             } else if is_image_ext(&entry.extension) {
                 self.preview_text = None;
             } else {
@@ -855,15 +854,16 @@ impl AzurchApp {
         cx.notify();
     }
 
-    fn set_theme(&mut self, theme: ThemeKind, cx: &mut Context<Self>) {
+    fn set_theme(&mut self, theme: ThemeKind, window: &mut Window, cx: &mut Context<Self>) {
         self.settings.theme = theme;
         self.palette = AzurchPalette::for_theme(theme);
+        self.palette.sync_platform(Some(window), cx);
         self.settings.save();
         cx.notify();
     }
 
     fn set_scale(&mut self, scale: u32, window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.ui_scale = scale.clamp(80, 150);
+        self.settings.ui_scale = scale.clamp(80, 140);
         window.set_rem_size(px(16.0 * (self.settings.ui_scale as f32 / 100.0)));
         self.settings.save();
         cx.notify();
@@ -1162,23 +1162,24 @@ impl AzurchApp {
         }
     }
 
-    fn badge_for_entry(&self, entry: &ResolvedEntry) -> (&'static str, Hsla) {
+    fn icon_for_entry(&self, entry: &ResolvedEntry) -> (&'static str, Hsla) {
         if entry.is_dir {
-            return ("DIR", self.palette.amber);
+            return ("folder", self.palette.text_secondary);
         }
         match entry.extension.to_ascii_lowercase().as_str() {
-            "rs" => ("RS", self.palette.rose),
-            "ts" | "tsx" | "js" | "jsx" => ("JS", self.palette.azure),
-            "py" => ("PY", self.palette.emerald),
-            "toml" | "json" | "yaml" | "yml" => ("CFG", self.palette.violet),
-            "md" | "txt" | "pdf" | "docx" => ("DOC", self.palette.azure),
-            "zip" | "7z" | "tar" | "gz" | "rar" => ("ARC", self.palette.amber),
-            "png" | "jpg" | "jpeg" | "svg" | "webp" | "mp4" | "gif" | "bmp" => {
-                ("MED", self.palette.violet)
+            "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "h" | "hpp" | "cs"
+            | "java" | "kt" | "swift" | "zig" | "toml" | "json" | "yaml" | "yml" | "sql"
+            | "sh" | "ps1" | "html" | "css" => ("file-code", self.palette.text_secondary),
+            "md" | "txt" | "pdf" | "doc" | "docx" | "rtf" | "csv" => {
+                ("file-text", self.palette.text_secondary)
             }
-            "exe" | "dll" | "msi" => ("BIN", self.palette.rose),
-            "" => ("FILE", self.palette.text_muted),
-            _ => ("FILE", self.palette.text_secondary),
+            "zip" | "7z" | "tar" | "gz" | "xz" | "zst" | "rar" => {
+                ("archive", self.palette.text_secondary)
+            }
+            "png" | "jpg" | "jpeg" | "svg" | "webp" | "mp4" | "mkv" | "mov" | "gif" | "bmp" => {
+                ("image", self.palette.text_secondary)
+            }
+            _ => ("file", self.palette.text_muted),
         }
     }
 
@@ -1186,8 +1187,8 @@ impl AzurchApp {
         let p = self.palette;
         h_flex()
             .w_full()
+            .h(px(40.0))
             .px_4()
-            .py_2()
             .items_center()
             .justify_between()
             .bg(p.bg_panel)
@@ -1195,126 +1196,135 @@ impl AzurchApp {
             .border_color(p.border)
             .child(
                 h_flex()
-                    .gap_2p5()
+                    .gap_3()
                     .items_center()
-                    .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(p.azure))
                     .child(
-                        div()
-                            .text_sm()
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(p.text_primary)
-                            .child("Azurch"),
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(d2_icon("search", 16.0, p.text_primary))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(p.text_primary)
+                                    .child("Azurch"),
+                            ),
                     )
+                    .child(div().w(px(1.0)).h(px(16.0)).bg(p.border))
                     .child(
                         div()
-                            .px_2()
-                            .py_0p5()
-                            .rounded_full()
-                            .bg(p.bg_elevated)
-                            .border_1()
-                            .border_color(p.border)
                             .text_xs()
                             .text_color(if self.indexing_active {
-                                p.azure
+                                p.accent
                             } else {
-                                p.emerald
+                                p.text_muted
                             })
                             .child(if self.indexing_active {
-                                "● INDEXING"
+                                "Indexing"
                             } else {
-                                "● LIVE"
+                                "Live"
                             }),
                     ),
             )
             .child(
                 h_flex()
-                    .gap_1p5()
+                    .gap_1()
                     .items_center()
                     .child(
-                        Button::new("quicklook-btn")
-                            .xsmall()
-                            .when(self.quick_look_open, |b| b.primary())
-                            .when(!self.quick_look_open, |b| b.ghost())
-                            .label("Quick Look (F3)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(i) = this.selected_idx {
-                                    this.quick_look_open = !this.quick_look_open;
-                                    if this.quick_look_open {
-                                        this.select_index(i, cx);
-                                    } else {
-                                        cx.notify();
-                                    }
+                        toolbar_btn(
+                            "quicklook-btn",
+                            "eye",
+                            "Quick Look",
+                            self.quick_look_open,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(i) = this.selected_idx {
+                                this.quick_look_open = !this.quick_look_open;
+                                if this.quick_look_open {
+                                    this.select_index(i, cx);
+                                } else {
+                                    cx.notify();
                                 }
-                            })),
+                            }
+                        })),
                     )
                     .child(
-                        Button::new("viewmode-toggle")
-                            .xsmall()
-                            .when(self.view_mode == ViewMode::MediaGrid, |b| b.primary())
-                            .when(self.view_mode == ViewMode::List, |b| b.ghost())
-                            .label(if self.view_mode == ViewMode::MediaGrid {
+                        toolbar_btn(
+                            "viewmode-toggle",
+                            if self.view_mode == ViewMode::MediaGrid {
+                                "layout-grid"
+                            } else {
+                                "list"
+                            },
+                            if self.view_mode == ViewMode::MediaGrid {
                                 "Grid"
                             } else {
                                 "List"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.view_mode = match this.view_mode {
-                                    ViewMode::List => ViewMode::MediaGrid,
-                                    ViewMode::MediaGrid => ViewMode::List,
-                                };
-                                cx.notify();
-                            })),
+                            },
+                            self.view_mode == ViewMode::MediaGrid,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.view_mode = match this.view_mode {
+                                ViewMode::List => ViewMode::MediaGrid,
+                                ViewMode::MediaGrid => ViewMode::List,
+                            };
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        Button::new("syntax-toggle")
-                            .xsmall()
-                            .when(self.show_suggest, |b| b.primary())
-                            .when(!self.show_suggest, |b| b.ghost())
-                            .label("? Syntax")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_suggest = !this.show_suggest;
-                                cx.notify();
-                            })),
+                        toolbar_btn(
+                            "syntax-toggle",
+                            "circle-question-mark",
+                            "Syntax",
+                            self.show_suggest,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_suggest = !this.show_suggest;
+                            cx.notify();
+                        })),
                     )
                     .child(
-                        Button::new("case-toggle")
-                            .xsmall()
-                            .when(self.settings.case_sensitive, |b| b.primary())
-                            .when(!self.settings.case_sensitive, |b| b.ghost())
-                            .label("Aa")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.case_sensitive = !this.settings.case_sensitive;
-                                this.settings.save();
-                                this.run_search(true, cx);
-                            })),
+                        icon_btn(
+                            "case-toggle",
+                            "case-sensitive",
+                            self.settings.case_sensitive,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.settings.case_sensitive = !this.settings.case_sensitive;
+                            this.settings.save();
+                            this.run_search(true, cx);
+                        })),
                     )
                     .child(
-                        Button::new("preview-toggle")
-                            .xsmall()
-                            .when(self.settings.show_preview, |b| b.primary())
-                            .when(!self.settings.show_preview, |b| b.ghost())
-                            .label("Preview")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_preview(cx);
-                            })),
+                        icon_btn(
+                            "preview-toggle",
+                            "panel-right",
+                            self.settings.show_preview,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_preview(cx);
+                        })),
                     )
+                    .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(p.border))
                     .child(
-                        Button::new("export-btn")
-                            .xsmall()
-                            .ghost()
-                            .label("Export CSV")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        toolbar_btn("export-btn", "download", "CSV", false, p).on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.export_results_csv(cx);
-                            })),
+                            }),
+                        ),
                     )
                     .child(
-                        Button::new("reindex-btn")
-                            .xsmall()
-                            .ghost()
-                            .label("Reindex")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                        icon_btn("reindex-btn", "refresh-cw", false, p).on_click(cx.listener(
+                            |this, _, _, cx| {
                                 this.rebuild_index_now(cx);
-                            })),
+                            },
+                        )),
                     ),
             )
     }
@@ -1323,8 +1333,8 @@ impl AzurchApp {
         let p = self.palette;
         h_flex()
             .w_full()
-            .px_3()
-            .py_1()
+            .h(px(32.0))
+            .px_2()
             .gap_1()
             .items_center()
             .bg(p.bg_canvas)
@@ -1335,22 +1345,22 @@ impl AzurchApp {
                 let can_close = self.tabs.len() > 1;
                 h_flex()
                     .id(("tab", ix))
-                    .px_2p5()
-                    .py_1()
-                    .gap_1p5()
-                    .rounded_md()
+                    .h_full()
+                    .px_3()
+                    .gap_2()
+                    .items_center()
                     .cursor_pointer()
                     .text_xs()
+                    .border_b_2()
                     .when(active, |el| {
-                        el.bg(p.bg_elevated)
-                            .border_1()
-                            .border_color(p.azure_soft)
-                            .text_color(p.azure)
-                            .font_weight(FontWeight::SEMIBOLD)
+                        el.border_color(p.accent)
+                            .text_color(p.text_primary)
+                            .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!active, |el| {
-                        el.text_color(p.text_secondary)
-                            .hover(|s| s.bg(p.bg_row_hover))
+                        el.border_color(gpui_kit::transparent_black())
+                            .text_color(p.text_muted)
+                            .hover(|s| s.text_color(p.text_secondary).bg(p.bg_row_hover))
                     })
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_tab(ix, window, cx);
@@ -1360,90 +1370,121 @@ impl AzurchApp {
                         el.child(
                             div()
                                 .id(("tab-close", ix))
-                                .px_1()
-                                .text_color(p.text_muted)
-                                .hover(|s| s.text_color(p.rose))
+                                .p_1()
+                                .rounded_sm()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .hover(|s| s.bg(p.bg_elevated))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.close_tab(ix, window, cx);
                                 }))
-                                .child("×"),
+                                .child(d2_icon("x", 12.0, p.text_muted)),
                         )
                     })
             }))
             .child(
-                Button::new("new-tab-btn")
-                    .xsmall()
-                    .ghost()
-                    .label("+")
-                    .on_click(cx.listener(|this, _, window, cx| {
+                icon_btn("new-tab-btn", "plus", false, p).on_click(cx.listener(
+                    |this, _, window, cx| {
                         this.new_tab(window, cx);
-                    })),
+                    },
+                )),
             )
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let pin_count = self.settings.pinned_paths.len();
-        let pin_sub = if pin_count == 0 {
-            "Starred items".to_string()
-        } else {
-            format!("{pin_count} starred")
-        };
-        let nav_items = [
-            (Page::Search, "Search", "Instant index".to_string()),
-            (Page::LargestFiles, "Top Files", "Size > 1 MB".to_string()),
-            (Page::RecentToday, "Recent", "Modified 24h".to_string()),
-            (Page::Pinned, "Pinned", pin_sub),
-            (Page::Settings, "Settings", "Theme & scale".to_string()),
+        let nav_items: [(Page, &'static str, &'static str, Option<usize>); 5] = [
+            (Page::Search, "search", "Search", None),
+            (Page::LargestFiles, "hard-drive", "Top Files", None),
+            (Page::RecentToday, "clock", "Recent", None),
+            (
+                Page::Pinned,
+                "pin",
+                "Pinned",
+                (pin_count > 0).then_some(pin_count),
+            ),
+            (Page::Settings, "settings", "Settings", None),
         ];
 
         v_flex()
-            .w(px(164.0))
+            .w(px(160.0))
             .h_full()
             .bg(p.bg_panel)
             .border_r_1()
             .border_color(p.border)
             .p_2()
             .gap_1()
-            .children(nav_items.into_iter().enumerate().map(|(ix, (pg, title, sub))| {
-                let active = self.page == pg;
-                h_flex()
-                    .id(("nav", ix))
-                    .w_full()
-                    .px_2p5()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .border_l_2()
-                    .when(active, |el| {
-                        el.bg(p.bg_row_selected).border_color(p.azure)
-                    })
-                    .when(!active, |el| {
-                        el.border_color(gpui_kit::transparent_black())
-                            .hover(|s| s.bg(p.bg_row_hover))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.page = pg;
-                        if pg != Page::Settings {
-                            this.run_search(true, cx);
+            .children(
+                nav_items
+                    .into_iter()
+                    .enumerate()
+                    .map(|(ix, (pg, icon_name, title, badge_count))| {
+                        let active = self.page == pg;
+                        let fg = if active {
+                            p.text_primary
                         } else {
-                            cx.notify();
-                        }
-                    }))
-                    .child(
-                        v_flex()
-                            .gap_0p5()
+                            p.text_secondary
+                        };
+                        h_flex()
+                            .id(("nav", ix))
+                            .w_full()
+                            .h(px(32.0))
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .border_l_2()
+                            .when(active, |el| {
+                                el.bg(p.bg_row_selected).border_color(p.accent)
+                            })
+                            .when(!active, |el| {
+                                el.border_color(gpui_kit::transparent_black())
+                                    .hover(|s| s.bg(p.bg_row_hover))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.page = pg;
+                                if pg != Page::Settings {
+                                    this.run_search(true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }))
                             .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(if active { p.azure } else { p.text_primary })
-                                    .child(title),
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(d2_icon(
+                                        icon_name,
+                                        14.0,
+                                        if active { p.accent } else { p.text_secondary },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(fg)
+                                            .child(title),
+                                    ),
                             )
-                            .child(div().text_xs().text_color(p.text_muted).child(sub)),
-                    )
-            }))
+                            .when_some(badge_count, |el, count| {
+                                el.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(p.text_muted)
+                                        .child(count.to_string()),
+                                )
+                            })
+                    }),
+            )
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1466,16 +1507,15 @@ impl AzurchApp {
 
         v_flex()
             .w_full()
-            .px_4()
-            .py_2p5()
-            .gap_2()
             .bg(p.bg_canvas)
             .border_b_1()
             .border_color(p.border)
             .child(
                 h_flex()
                     .w_full()
-                    .gap_2()
+                    .px_4()
+                    .py_2()
+                    .gap_3()
                     .items_center()
                     .child(
                         div()
@@ -1484,118 +1524,147 @@ impl AzurchApp {
                     )
                     .child(
                         h_flex()
-                            .gap_2()
-                            .px_2p5()
-                            .py_1p5()
-                            .rounded_md()
-                            .bg(p.bg_elevated)
-                            .border_1()
-                            .border_color(p.border)
+                            .gap_3()
+                            .items_center()
                             .text_xs()
-                            .child(
-                                div()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.azure)
-                                    .child(latency_label),
-                            )
+                            .child(div().text_color(p.text_muted).child(latency_label))
                             .child(
                                 div()
                                     .text_color(p.text_secondary)
-                                    .child(format!("{} hits", self.total_matched)),
+                                    .child(format!("{} items", self.total_matched)),
                             ),
                     ),
             )
             .when_some(self.folder_scope.as_ref(), |el, scope| {
                 el.child(
                     h_flex()
+                        .w_full()
+                        .h(px(28.0))
+                        .px_4()
                         .gap_2()
                         .items_center()
-                        .px_2p5()
-                        .py_1()
-                        .rounded_md()
-                        .bg(p.azure_soft)
+                        .justify_between()
+                        .border_t_1()
+                        .border_color(p.border)
+                        .bg(p.bg_panel)
                         .text_xs()
                         .child(
-                            div()
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(p.azure)
-                                .child(format!("Scope: {scope}")),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .overflow_hidden()
+                                .child(d2_icon("folder-search", 14.0, p.accent))
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_color(p.text_secondary)
+                                        .child(scope.clone()),
+                                ),
                         )
                         .child(
-                            Button::new("clear-scope")
-                                .xsmall()
-                                .ghost()
-                                .label("× Clear")
-                                .on_click(cx.listener(|this, _, _, cx| {
+                            icon_btn("clear-scope", "x", false, p).on_click(cx.listener(
+                                |this, _, _, cx| {
                                     this.folder_scope = None;
                                     this.sync_active_tab();
                                     this.run_search(true, cx);
-                                })),
+                                },
+                            )),
                         ),
                 )
             })
             .when(self.show_suggest, |el| {
                 el.child(
                     v_flex()
-                        .p_2()
-                        .rounded_md()
+                        .w_full()
+                        .px_4()
+                        .py_2()
+                        .gap_2()
                         .bg(p.bg_panel)
-                        .border_1()
+                        .border_t_1()
                         .border_color(p.border)
-                        .gap_1p5()
-                        .child(
-                            div()
-                                .text_xs()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(p.azure)
-                                .child("SEARCH SYNTAX — Click to insert"),
-                        )
                         .child(
                             h_flex()
-                                .gap_1p5()
+                                .gap_2()
                                 .flex_wrap()
                                 .children(SYNTAX_HINTS.into_iter().enumerate().map(
                                     |(ix, (code, desc))| {
-                                        Button::new(("hint", ix))
-                                            .xsmall()
-                                            .ghost()
-                                            .label(format!("{code}  ({desc})"))
+                                        h_flex()
+                                            .id(("hint", ix))
+                                            .h(px(24.0))
+                                            .px_2()
+                                            .gap_1()
+                                            .items_center()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .text_xs()
+                                            .hover(|s| s.bg(p.bg_row_hover))
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.apply_syntax_snippet(code, window, cx);
                                             }))
+                                            .child(div().text_color(p.accent).child(code))
+                                            .child(div().text_color(p.text_muted).child(desc))
                                     },
                                 )),
                         )
                         .when(!self.settings.recent_queries.is_empty(), |el| {
                             el.child(
                                 h_flex()
-                                    .gap_1p5()
+                                    .gap_2()
                                     .flex_wrap()
                                     .items_center()
+                                    .pt_1()
+                                    .border_t_1()
+                                    .border_color(p.border)
                                     .child(
                                         div()
                                             .text_xs()
                                             .text_color(p.text_muted)
-                                            .child("Recent:"),
+                                            .child("Recent"),
                                     )
-                                    .children(self.settings.recent_queries.iter().take(6).enumerate().map(
-                                        |(ix, q)| {
-                                            let q_clone = q.clone();
-                                            Button::new(("recent-q", ix))
-                                                .xsmall()
-                                                .ghost()
-                                                .label(q_clone.clone())
-                                                .on_click(cx.listener(move |this, _, window, cx| {
-                                                    this.raw_query = q_clone.clone();
-                                                    this.search_input.update(cx, |s, cx| {
-                                                        s.set_value(q_clone.clone(), window, cx);
-                                                    });
-                                                    this.show_suggest = false;
-                                                    this.sync_active_tab();
-                                                    this.run_search(true, cx);
-                                                }))
-                                        },
-                                    )),
+                                    .children(
+                                        self.settings
+                                            .recent_queries
+                                            .iter()
+                                            .take(6)
+                                            .enumerate()
+                                            .map(|(ix, q)| {
+                                                let q_clone = q.clone();
+                                                let q_label = q.clone();
+                                                div()
+                                                    .id(("recent-q", ix))
+                                                    .h(px(24.0))
+                                                    .px_2()
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .text_xs()
+                                                    .text_color(p.text_secondary)
+                                                    .hover(|s| {
+                                                        s.bg(p.bg_row_hover)
+                                                            .text_color(p.text_primary)
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.raw_query = q_clone.clone();
+                                                            this.search_input.update(
+                                                                cx,
+                                                                |s, cx| {
+                                                                    s.set_value(
+                                                                        q_clone.clone(),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            );
+                                                            this.show_suggest = false;
+                                                            this.sync_active_tab();
+                                                            this.run_search(true, cx);
+                                                        },
+                                                    ))
+                                                    .child(q_label)
+                                            }),
+                                    ),
                             )
                         }),
                 )
@@ -1603,18 +1672,36 @@ impl AzurchApp {
             .when(self.page == Page::Search, |el| {
                 el.child(
                     h_flex()
-                        .gap_1p5()
+                        .w_full()
+                        .h(px(32.0))
+                        .px_4()
                         .items_center()
                         .justify_between()
+                        .border_t_1()
+                        .border_color(p.border)
                         .child(
-                            h_flex().gap_1p5().items_center().children(
+                            h_flex().h_full().gap_1().items_center().children(
                                 presets.into_iter().enumerate().map(|(ix, (preset, label))| {
                                     let active = self.preset == preset;
-                                    Button::new(("preset", ix))
-                                        .xsmall()
-                                        .when(active, |b| b.primary())
-                                        .when(!active, |b| b.ghost())
-                                        .label(label)
+                                    div()
+                                        .id(("preset", ix))
+                                        .h_full()
+                                        .px_2()
+                                        .flex()
+                                        .items_center()
+                                        .cursor_pointer()
+                                        .text_xs()
+                                        .border_b_2()
+                                        .when(active, |el| {
+                                            el.border_color(p.accent)
+                                                .text_color(p.text_primary)
+                                                .font_weight(FontWeight::MEDIUM)
+                                        })
+                                        .when(!active, |el| {
+                                            el.border_color(gpui_kit::transparent_black())
+                                                .text_color(p.text_muted)
+                                                .hover(|s| s.text_color(p.text_secondary))
+                                        })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.preset = preset;
                                             if preset == FilterPreset::Media {
@@ -1623,35 +1710,67 @@ impl AzurchApp {
                                             this.sync_active_tab();
                                             this.run_search(true, cx);
                                         }))
+                                        .child(label)
                                 }),
                             ),
                         )
                         .child(
-                            Button::new("excl-toggle")
-                                .xsmall()
-                                .when(self.settings.exclude_noisy, |b| b.primary())
-                                .when(!self.settings.exclude_noisy, |b| b.ghost())
-                                .label("Hide Excluded")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.settings.exclude_noisy = !this.settings.exclude_noisy;
-                                    this.settings.save();
-                                    this.run_search(true, cx);
-                                })),
+                            toolbar_btn(
+                                "excl-toggle",
+                                "eye-off",
+                                "Excluded",
+                                self.settings.exclude_noisy,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.settings.exclude_noisy = !this.settings.exclude_noisy;
+                                this.settings.save();
+                                this.run_search(true, cx);
+                            })),
                         ),
                 )
             })
     }
 
-    fn sort_label(&self, col: SortColumn, base: &str) -> String {
-        if self.sort_col == col {
-            let arrow = match self.sort_dir {
-                SortDirection::Asc => "▲",
-                SortDirection::Desc => "▼",
-            };
-            format!("{base} {arrow}")
-        } else {
-            base.to_string()
+    fn sort_header(
+        &self,
+        id: &'static str,
+        col: SortColumn,
+        label: &'static str,
+        width: f32,
+        align_right: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let p = self.palette;
+        let active = self.sort_col == col;
+        let mut el = h_flex()
+            .id(id)
+            .w(px(width))
+            .gap_1()
+            .items_center()
+            .cursor_pointer()
+            .text_color(if active {
+                p.text_primary
+            } else {
+                p.text_muted
+            })
+            .hover(|s| s.text_color(p.text_secondary))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.toggle_sort(col, cx);
+            }));
+
+        if align_right {
+            el = el.justify_end();
         }
+        el = el.child(label);
+        if active {
+            let icon_name = match self.sort_dir {
+                SortDirection::Asc => "chevron-up",
+                SortDirection::Desc => "chevron-down",
+            };
+            el = el.child(d2_icon(icon_name, 12.0, p.text_secondary));
+        }
+        el
     }
 
     fn render_media_grid(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1670,9 +1789,9 @@ impl AzurchApp {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_sm()
+                .text_xs()
                 .text_color(p.text_muted)
-                .child("No image files in current results. Switch to List view or select Media preset.")
+                .child("No image files in results")
                 .into_any_element();
         }
 
@@ -1690,19 +1809,15 @@ impl AzurchApp {
                         let selected = self.selected_idx == Some(orig_ix);
                         v_flex()
                             .id(("grid-item", orig_ix))
-                            .w(px(156.0))
+                            .w(px(160.0))
                             .p_2()
-                            .gap_1p5()
-                            .rounded_md()
+                            .gap_2()
+                            .rounded_sm()
                             .cursor_pointer()
-                            .bg(if selected {
-                                p.bg_row_selected
-                            } else {
-                                p.bg_panel
-                            })
+                            .when(selected, |el| el.bg(p.bg_row_selected))
+                            .when(!selected, |el| el.hover(|s| s.bg(p.bg_row_hover)))
                             .border_1()
-                            .border_color(if selected { p.azure } else { p.border })
-                            .hover(|s| s.bg(p.bg_row_hover))
+                            .border_color(p.border)
                             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                                 this.select_index(orig_ix, cx);
                                 if ev.click_count() >= 2 {
@@ -1713,8 +1828,7 @@ impl AzurchApp {
                                 div()
                                     .w_full()
                                     .h(px(104.0))
-                                    .rounded_sm()
-                                    .bg(p.bg_canvas)
+                                    .bg(p.bg_panel)
                                     .flex()
                                     .items_center()
                                     .justify_center()
@@ -1729,8 +1843,11 @@ impl AzurchApp {
                             .child(
                                 div()
                                     .text_xs()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.text_primary)
+                                    .text_color(if selected {
+                                        p.text_primary
+                                    } else {
+                                        p.text_secondary
+                                    })
                                     .truncate()
                                     .child(row.entry.name.clone()),
                             )
@@ -1751,56 +1868,28 @@ impl AzurchApp {
             .child(
                 h_flex()
                     .w_full()
+                    .h(px(28.0))
                     .px_3()
-                    .py_1p5()
+                    .items_center()
                     .bg(p.bg_panel)
                     .border_b_1()
                     .border_color(p.border)
                     .text_xs()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(p.text_muted)
+                    .child(div().w(px(32.0)))
+                    .child(self.sort_header("col-name", SortColumn::Name, "Name", 256.0, false, cx))
+                    .child(div().flex_1().child("Path"))
+                    .child(self.sort_header("col-size", SortColumn::Size, "Size", 88.0, true, cx))
                     .child(
-                        div()
-                            .id("col-type")
-                            .w(px(52.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_sort(SortColumn::Extension, cx);
-                            }))
-                            .child(self.sort_label(SortColumn::Extension, "TYPE")),
-                    )
-                    .child(
-                        div()
-                            .id("col-name")
-                            .w(px(250.0))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_sort(SortColumn::Name, cx);
-                            }))
-                            .child(self.sort_label(SortColumn::Name, "NAME")),
-                    )
-                    .child(div().flex_1().child("PATH"))
-                    .child(
-                        div()
-                            .id("col-size")
-                            .w(px(90.0))
-                            .text_right()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_sort(SortColumn::Size, cx);
-                            }))
-                            .child(self.sort_label(SortColumn::Size, "SIZE")),
-                    )
-                    .child(
-                        div()
-                            .id("col-mod")
-                            .w(px(130.0))
-                            .text_right()
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_sort(SortColumn::Modified, cx);
-                            }))
-                            .child(self.sort_label(SortColumn::Modified, "MODIFIED")),
+                        self.sort_header(
+                            "col-mod",
+                            SortColumn::Modified,
+                            "Modified",
+                            128.0,
+                            true,
+                            cx,
+                        ),
                     ),
             )
             .child(if row_count == 0 {
@@ -1809,9 +1898,9 @@ impl AzurchApp {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .text_sm()
+                    .text_xs()
                     .text_color(p.text_muted)
-                    .child("No matching files or folders.")
+                    .child("No matches")
                     .into_any_element()
             } else {
                 uniform_list(
@@ -1824,7 +1913,7 @@ impl AzurchApp {
                             let row = &this.results[ix];
                             let entry = &row.entry;
                             let selected = this.selected_idx == Some(ix);
-                            let (badge_text, badge_color) = this.badge_for_entry(entry);
+                            let (icon_name, icon_color) = this.icon_for_entry(entry);
                             let size_str = if entry.is_dir {
                                 "—".to_string()
                             } else {
@@ -1843,7 +1932,7 @@ impl AzurchApp {
                                     .cursor_pointer()
                                     .border_l_2()
                                     .when(selected, |el| {
-                                        el.bg(p.bg_row_selected).border_color(p.azure)
+                                        el.bg(p.bg_row_selected).border_color(p.accent)
                                     })
                                     .when(!selected, |el| {
                                         el.border_color(gpui_kit::transparent_black())
@@ -1856,17 +1945,19 @@ impl AzurchApp {
                                         }
                                     }))
                                     .child(
-                                        div().w(px(52.0)).child(
-                                            div()
-                                                .px_1()
-                                                .py_0p5()
-                                                .rounded_sm()
-                                                .bg(p.bg_elevated)
-                                                .text_color(badge_color)
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_xs()
-                                                .child(badge_text),
-                                        ),
+                                        div()
+                                            .w(px(32.0))
+                                            .flex()
+                                            .items_center()
+                                            .child(d2_icon(
+                                                icon_name,
+                                                14.0,
+                                                if selected {
+                                                    p.text_primary
+                                                } else {
+                                                    icon_color
+                                                },
+                                            )),
                                     )
                                     .child(render_highlighted_name(
                                         &entry.name,
@@ -1878,19 +1969,19 @@ impl AzurchApp {
                                             .flex_1()
                                             .pr_2()
                                             .truncate()
-                                            .text_color(p.text_secondary)
+                                            .text_color(p.text_muted)
                                             .child(entry.parent_path.clone()),
                                     )
                                     .child(
                                         div()
-                                            .w(px(90.0))
+                                            .w(px(88.0))
                                             .text_right()
                                             .text_color(p.text_secondary)
                                             .child(size_str),
                                     )
                                     .child(
                                         div()
-                                            .w(px(130.0))
+                                            .w(px(128.0))
                                             .text_right()
                                             .text_color(p.text_muted)
                                             .child(mtime_str),
@@ -1911,21 +2002,28 @@ impl AzurchApp {
         let p = self.palette;
         div()
             .id("preview-splitter")
-            .w(px(5.0))
+            .w(px(4.0))
             .h_full()
+            .flex()
+            .justify_center()
             .cursor_col_resize()
-            .bg(if self.dragging_splitter {
-                p.azure
-            } else {
-                p.border
-            })
-            .hover(|s| s.bg(p.azure))
+            .child(
+                div()
+                    .w(px(1.0))
+                    .h_full()
+                    .bg(if self.dragging_splitter {
+                        p.accent
+                    } else {
+                        p.border
+                    }),
+            )
+            .hover(|s| s.bg(p.accent_soft))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, _, cx| {
                     if ev.click_count >= 2 {
-                        this.settings.preview_width = 380.0;
-                        this.preview_anim.animate_to(380.0);
+                        this.settings.preview_width = 360.0;
+                        this.preview_anim.animate_to(360.0);
                         this.settings.save();
                     } else {
                         this.dragging_splitter = true;
@@ -1946,8 +2044,6 @@ impl AzurchApp {
             .w(px(width))
             .h_full()
             .bg(p.bg_panel)
-            .p_3()
-            .gap_3()
             .overflow_hidden()
             .when_some(selected, |el, row| {
                 let entry = &row.entry;
@@ -1956,11 +2052,16 @@ impl AzurchApp {
 
                 el.child(
                     v_flex()
+                        .w_full()
+                        .px_4()
+                        .py_3()
                         .gap_1()
+                        .border_b_1()
+                        .border_color(p.border)
                         .child(
                             div()
                                 .text_sm()
-                                .font_weight(FontWeight::BOLD)
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.text_primary)
                                 .truncate()
                                 .child(entry.name.clone()),
@@ -1969,118 +2070,96 @@ impl AzurchApp {
                             div()
                                 .text_xs()
                                 .text_color(p.text_muted)
+                                .truncate()
                                 .child(entry.full_path.clone()),
                         ),
                 )
                 .child(
-                    v_flex()
-                        .gap_1p5()
+                    h_flex()
+                        .w_full()
+                        .px_3()
+                        .py_2()
+                        .gap_1()
+                        .flex_wrap()
+                        .border_b_1()
+                        .border_color(p.border)
                         .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("act-open")
-                                        .xsmall()
-                                        .primary()
-                                        .label("Open")
-                                        .on_click(cx.listener(|this, _, _, _| this.open_selected())),
-                                )
-                                .child(
-                                    Button::new("act-folder")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Folder")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.open_selected_folder();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("act-term")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Terminal")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.open_selected_terminal();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("act-copy")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Copy Path")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.copy_selected_path(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("act-pin")
-                                        .xsmall()
-                                        .when(pinned, |b| b.primary())
-                                        .when(!pinned, |b| b.ghost())
-                                        .label(if pinned { "★" } else { "☆" })
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.toggle_pin_selected(cx);
-                                        })),
-                                ),
+                            toolbar_btn("act-open", "external-link", "Open", true, p).on_click(
+                                cx.listener(|this, _, _, _| this.open_selected()),
+                            ),
                         )
                         .child(
-                            h_flex()
-                                .gap_1p5()
-                                .child(
-                                    Button::new("act-scope")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Scope")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.scope_to_selected_folder(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("act-props")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Props")
-                                        .on_click(cx.listener(|this, _, _, _| {
-                                            this.show_selected_properties();
-                                        })),
-                                )
-                                .child(
-                                    Button::new("act-locks")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Locks")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.check_selected_locks(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("act-hash")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("SHA-256")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.compute_selected_sha256(cx);
-                                        })),
-                                )
-                                .child(
-                                    Button::new("act-trash")
-                                        .xsmall()
-                                        .ghost()
-                                        .label("Trash")
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.trash_selected(cx);
-                                        })),
-                                ),
+                            icon_btn("act-folder", "folder-open", false, p).on_click(
+                                cx.listener(|this, _, _, _| {
+                                    this.open_selected_folder();
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_btn("act-term", "terminal", false, p).on_click(cx.listener(
+                                |this, _, _, _| {
+                                    this.open_selected_terminal();
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_btn("act-copy", "copy", false, p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.copy_selected_path(cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_btn("act-pin", "pin", pinned, p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.toggle_pin_selected(cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_btn("act-scope", "folder-search", false, p).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.scope_to_selected_folder(cx);
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_btn("act-props", "info", false, p).on_click(cx.listener(
+                                |this, _, _, _| {
+                                    this.show_selected_properties();
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_btn("act-locks", "lock", false, p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.check_selected_locks(cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_btn("act-hash", "hash", false, p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.compute_selected_sha256(cx);
+                                },
+                            )),
+                        )
+                        .child(
+                            icon_btn("act-trash", "trash", false, p).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.trash_selected(cx);
+                                },
+                            )),
                         ),
                 )
                 .child(
                     v_flex()
-                        .p_2p5()
-                        .rounded_md()
-                        .bg(p.bg_elevated)
-                        .border_1()
-                        .border_color(p.border)
+                        .w_full()
+                        .px_4()
+                        .py_3()
                         .gap_1()
+                        .border_b_1()
+                        .border_color(p.border)
                         .text_xs()
                         .child(meta_row("Size", &format_bytes(entry.size), p))
                         .child(meta_row(
@@ -2088,7 +2167,7 @@ impl AzurchApp {
                             &format_timestamp(entry.modified_secs),
                             p,
                         ))
-                        .child(meta_row("FRN / ID", &format!("0x{:X}", entry.frn), p))
+                        .child(meta_row("ID", &format!("0x{:X}", entry.frn), p))
                         .when_some(self.preview_sha256.as_ref(), |el, hash| {
                             el.child(meta_row("SHA-256", &hash[..24], p))
                         }),
@@ -2096,90 +2175,93 @@ impl AzurchApp {
                 .when_some(self.preview_locks.as_ref(), |el, locks| {
                     el.child(
                         v_flex()
-                            .p_2()
-                            .rounded_md()
-                            .bg(p.bg_canvas)
-                            .border_1()
-                            .border_color(p.border)
+                            .w_full()
+                            .px_4()
+                            .py_3()
                             .gap_1()
+                            .border_b_1()
+                            .border_color(p.border)
                             .text_xs()
                             .child(
                                 div()
-                                    .font_weight(FontWeight::BOLD)
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(if locks.is_empty() {
-                                        p.emerald
+                                        p.status_ok
                                     } else {
-                                        p.amber
+                                        p.status_warn
                                     })
                                     .child(if locks.is_empty() {
-                                        "No active file locks detected".to_string()
+                                        "No active locks".to_string()
                                     } else {
-                                        format!("Locked by {} process(es):", locks.len())
+                                        format!("Locked ({})", locks.len())
                                     }),
                             )
                             .children(locks.iter().take(5).map(|lp| {
                                 div()
                                     .text_color(p.text_secondary)
-                                    .child(format!("• {} (PID {})", lp.name, lp.pid))
+                                    .child(format!("{}  PID {}", lp.name, lp.pid))
                             })),
                     )
                 })
-                .when(self.content_searching || !self.content_matches.is_empty(), |el| {
-                    el.child(
-                        v_flex()
-                            .gap_1()
-                            .p_2()
-                            .rounded_md()
-                            .bg(p.bg_canvas)
-                            .border_1()
-                            .border_color(p.azure_soft)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(p.azure)
-                                    .child(if self.content_searching {
-                                        "SEARCHING CONTENTS...".to_string()
-                                    } else {
-                                        format!(
-                                            "CONTENT MATCHES ({} in {}ms)",
-                                            self.content_matches.len(),
-                                            self.content_elapsed_ms
-                                        )
-                                    }),
-                            )
-                            .children(self.content_matches.iter().take(6).enumerate().map(
-                                |(mix, m)| {
-                                    let match_path = m.path.clone();
+                .when(
+                    self.content_searching || !self.content_matches.is_empty(),
+                    |el| {
+                        el.child(
+                            v_flex()
+                                .w_full()
+                                .px_4()
+                                .py_3()
+                                .gap_1()
+                                .border_b_1()
+                                .border_color(p.border)
+                                .child(
                                     div()
-                                        .id(("cmatch", mix))
                                         .text_xs()
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.text_secondary)
-                                        .cursor_pointer()
-                                        .truncate()
-                                        .hover(|s| s.text_color(p.azure))
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            if let Some(pos) = this
-                                                .results
-                                                .iter()
-                                                .position(|r| r.entry.full_path == match_path)
-                                            {
-                                                this.select_index(pos, cx);
-                                            }
-                                        }))
-                                        .child(format!("L{}: {}", m.line_number, m.line_preview))
-                                },
-                            )),
-                    )
-                })
+                                        .child(if self.content_searching {
+                                            "Searching contents...".to_string()
+                                        } else {
+                                            format!(
+                                                "Matches ({} in {} ms)",
+                                                self.content_matches.len(),
+                                                self.content_elapsed_ms
+                                            )
+                                        }),
+                                )
+                                .children(self.content_matches.iter().take(6).enumerate().map(
+                                    |(mix, m)| {
+                                        let match_path = m.path.clone();
+                                        div()
+                                            .id(("cmatch", mix))
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .cursor_pointer()
+                                            .truncate()
+                                            .hover(|s| s.text_color(p.text_primary))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if let Some(pos) = this
+                                                    .results
+                                                    .iter()
+                                                    .position(|r| r.entry.full_path == match_path)
+                                                {
+                                                    this.select_index(pos, cx);
+                                                }
+                                            }))
+                                            .child(format!(
+                                                "L{}  {}",
+                                                m.line_number, m.line_preview
+                                            ))
+                                    },
+                                )),
+                        )
+                    },
+                )
                 .child(if is_img {
                     div()
                         .flex_1()
-                        .p_2()
-                        .rounded_md()
+                        .p_4()
                         .bg(p.bg_canvas)
-                        .border_1()
-                        .border_color(p.border)
                         .flex()
                         .items_center()
                         .justify_center()
@@ -2194,18 +2276,15 @@ impl AzurchApp {
                 } else {
                     div()
                         .flex_1()
-                        .p_2p5()
-                        .rounded_md()
+                        .p_4()
                         .bg(p.bg_canvas)
-                        .border_1()
-                        .border_color(p.border)
                         .overflow_hidden()
                         .text_xs()
                         .text_color(p.text_secondary)
                         .child(
                             self.preview_text
                                 .clone()
-                                .unwrap_or_else(|| "Binary or unreadable file.".to_string()),
+                                .unwrap_or_else(|| "Binary or unreadable file".to_string()),
                         )
                         .into_any_element()
                 })
@@ -2219,7 +2298,7 @@ impl AzurchApp {
                         .justify_center()
                         .text_xs()
                         .text_color(p.text_muted)
-                        .child("Select a file to inspect"),
+                        .child("No selection"),
                 )
             })
     }
@@ -2232,7 +2311,7 @@ impl AzurchApp {
             .id("quick-look-backdrop")
             .absolute()
             .inset_0()
-            .bg(rgba(0x00000099))
+            .bg(rgba(0x000000A6))
             .flex()
             .items_center()
             .justify_center()
@@ -2243,14 +2322,13 @@ impl AzurchApp {
             .child(
                 v_flex()
                     .id("quick-look-card")
-                    .w(px(760.0))
-                    .h(px(540.0))
-                    .p_4()
-                    .gap_3()
-                    .rounded_lg()
+                    .w(px(768.0))
+                    .h(px(544.0))
+                    .rounded_sm()
                     .bg(p.bg_panel)
                     .border_1()
-                    .border_color(p.azure_soft)
+                    .border_color(p.border)
+                    .overflow_hidden()
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
@@ -2259,24 +2337,31 @@ impl AzurchApp {
                         let is_img = !entry.is_dir && is_image_ext(&entry.extension);
                         el.child(
                             h_flex()
+                                .px_4()
+                                .py_3()
                                 .justify_between()
                                 .items_center()
+                                .border_b_1()
+                                .border_color(p.border)
                                 .child(
                                     v_flex()
-                                        .gap_0p5()
+                                        .gap_1()
+                                        .overflow_hidden()
                                         .child(
                                             div()
                                                 .text_sm()
-                                                .font_weight(FontWeight::BOLD)
+                                                .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(p.text_primary)
+                                                .truncate()
                                                 .child(entry.name.clone()),
                                         )
                                         .child(
                                             div()
                                                 .text_xs()
                                                 .text_color(p.text_muted)
+                                                .truncate()
                                                 .child(format!(
-                                                    "{} · {}",
+                                                    "{}  {}",
                                                     format_bytes(entry.size),
                                                     entry.full_path
                                                 )),
@@ -2284,44 +2369,35 @@ impl AzurchApp {
                                 )
                                 .child(
                                     h_flex()
-                                        .gap_1p5()
+                                        .gap_1()
                                         .child(
-                                            Button::new("ql-open")
-                                                .xsmall()
-                                                .primary()
-                                                .label("Open")
+                                            toolbar_btn("ql-open", "external-link", "Open", true, p)
                                                 .on_click(cx.listener(|this, _, _, _| {
                                                     this.open_selected();
                                                 })),
                                         )
                                         .child(
-                                            Button::new("ql-folder")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Folder")
-                                                .on_click(cx.listener(|this, _, _, _| {
+                                            icon_btn("ql-folder", "folder-open", false, p).on_click(
+                                                cx.listener(|this, _, _, _| {
                                                     this.open_selected_folder();
-                                                })),
+                                                }),
+                                            ),
                                         )
                                         .child(
-                                            Button::new("ql-close")
-                                                .xsmall()
-                                                .ghost()
-                                                .label("Esc")
-                                                .on_click(cx.listener(|this, _, _, cx| {
+                                            icon_btn("ql-close", "x", false, p).on_click(
+                                                cx.listener(|this, _, _, cx| {
                                                     this.quick_look_open = false;
                                                     cx.notify();
-                                                })),
+                                                }),
+                                            ),
                                         ),
                                 ),
                         )
                         .child(if is_img {
                             div()
                                 .flex_1()
-                                .rounded_md()
+                                .p_4()
                                 .bg(p.bg_canvas)
-                                .border_1()
-                                .border_color(p.border)
                                 .flex()
                                 .items_center()
                                 .justify_center()
@@ -2329,25 +2405,22 @@ impl AzurchApp {
                                 .child(
                                     img(PathBuf::from(&entry.full_path))
                                         .max_w_full()
-                                        .max_h(px(440.0))
+                                        .max_h(px(448.0))
                                         .object_fit(ObjectFit::Contain),
                                 )
                                 .into_any_element()
                         } else {
                             div()
                                 .flex_1()
-                                .p_3()
-                                .rounded_md()
+                                .p_4()
                                 .bg(p.bg_canvas)
-                                .border_1()
-                                .border_color(p.border)
                                 .overflow_hidden()
                                 .text_xs()
                                 .text_color(p.text_secondary)
                                 .child(
                                     self.preview_text
                                         .clone()
-                                        .unwrap_or_else(|| "Binary or unreadable file.".to_string()),
+                                        .unwrap_or_else(|| "Binary or unreadable file".to_string()),
                                 )
                                 .into_any_element()
                         })
@@ -2368,269 +2441,269 @@ impl AzurchApp {
             .bg(p.bg_canvas)
             .child(
                 v_flex()
+                    .w_full()
+                    .max_w(px(768.0))
                     .p_6()
-                    .gap_4()
                     .child(
                         v_flex()
+                            .pb_4()
                             .gap_1()
+                            .border_b_1()
+                            .border_color(p.border)
                             .child(
                                 div()
-                                    .text_lg()
-                                    .font_weight(FontWeight::BOLD)
+                                    .text_base()
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(p.text_primary)
-                                    .child("Appearance & System Settings"),
+                                    .child("Settings"),
                             )
                             .child(
                                 div()
                                     .text_xs()
                                     .text_color(p.text_muted)
-                                    .child(format!(
-                                        "Persisted to {}",
-                                        AzurchSettings::config_path().display()
-                                    )),
+                                    .child(AzurchSettings::config_path().display().to_string()),
                             ),
                     )
+                    // Theme section (flat divider, no card box)
                     .child(
                         v_flex()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(p.bg_panel)
-                            .border_1()
-                            .border_color(p.border)
+                            .py_4()
                             .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("Theme"),
-                            )
+                            .border_b_1()
+                            .border_color(p.border)
+                            .child(section_label("Theme", p))
                             .child(
                                 h_flex().gap_2().flex_wrap().children(
                                     ThemeKind::ALL.into_iter().enumerate().map(|(ix, kind)| {
                                         let active = self.settings.theme == kind;
-                                        Button::new(("theme-btn", ix))
-                                            .small()
-                                            .when(active, |b| b.primary())
-                                            .when(!active, |b| b.ghost())
-                                            .label(kind.label())
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                this.set_theme(kind, cx);
+                                        seg_btn(("theme-btn", ix), kind.label(), active, p)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_theme(kind, window, cx);
                                             }))
                                     }),
                                 ),
                             ),
                     )
+                    // Scale & Density section
                     .child(
                         v_flex()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(p.bg_panel)
-                            .border_1()
-                            .border_color(p.border)
+                            .py_4()
                             .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("UI Scale & Row Density"),
-                            )
+                            .border_b_1()
+                            .border_color(p.border)
+                            .child(section_label("Layout", p))
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap_3()
                                     .items_center()
                                     .child(
                                         div()
+                                            .w(px(64.0))
                                             .text_xs()
-                                            .text_color(p.text_secondary)
-                                            .child("Zoom:"),
+                                            .text_color(p.text_muted)
+                                            .child("Scale"),
                                     )
-                                    .children(scales.into_iter().enumerate().map(|(ix, sc)| {
-                                        let active = self.settings.ui_scale == sc;
-                                        Button::new(("scale-btn", ix))
-                                            .xsmall()
-                                            .when(active, |b| b.primary())
-                                            .when(!active, |b| b.ghost())
-                                            .label(format!("{sc}%"))
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.set_scale(sc, window, cx);
-                                            }))
-                                    })),
+                                    .child(
+                                        h_flex().gap_1().flex_wrap().children(
+                                            scales.into_iter().enumerate().map(|(ix, sc)| {
+                                                let active = self.settings.ui_scale == sc;
+                                                seg_btn(
+                                                    ("scale-btn", ix),
+                                                    format!("{sc}%"),
+                                                    active,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.set_scale(sc, window, cx);
+                                                    },
+                                                ))
+                                            }),
+                                        ),
+                                    ),
                             )
                             .child(
                                 h_flex()
-                                    .gap_2()
+                                    .gap_3()
                                     .items_center()
                                     .child(
                                         div()
+                                            .w(px(64.0))
                                             .text_xs()
-                                            .text_color(p.text_secondary)
-                                            .child("Density:"),
+                                            .text_color(p.text_muted)
+                                            .child("Density"),
                                     )
-                                    .children(RowDensity::ALL.into_iter().enumerate().map(
-                                        |(ix, d)| {
-                                            let active = self.settings.density == d;
-                                            Button::new(("dens-btn", ix))
-                                                .xsmall()
-                                                .when(active, |b| b.primary())
-                                                .when(!active, |b| b.ghost())
-                                                .label(d.label())
-                                                .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.set_density(d, cx);
-                                                }))
-                                        },
-                                    )),
+                                    .child(
+                                        h_flex().gap_1().flex_wrap().children(
+                                            RowDensity::ALL.into_iter().enumerate().map(
+                                                |(ix, d)| {
+                                                    let active = self.settings.density == d;
+                                                    seg_btn(("dens-btn", ix), d.label(), active, p)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.set_density(d, cx);
+                                                            },
+                                                        ))
+                                                },
+                                            ),
+                                        ),
+                                    ),
                             ),
                     )
+                    // Exclusions section
                     .child(
                         v_flex()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(p.bg_panel)
-                            .border_1()
-                            .border_color(p.border)
+                            .py_4()
                             .gap_3()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("Exclusions (Path & Folder Names)"),
-                            )
+                            .border_b_1()
+                            .border_color(p.border)
+                            .child(section_label("Exclusions", p))
                             .child(
                                 h_flex()
                                     .gap_2()
                                     .items_center()
                                     .child(div().flex_1().child(Input::new(&self.excl_input)))
                                     .child(
-                                        Button::new("excl-add")
-                                            .small()
-                                            .primary()
-                                            .label("Add")
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                                        toolbar_btn("excl-add", "plus", "Add", false, p).on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.add_exclusion_from_input(window, cx);
-                                            })),
+                                            }),
+                                        ),
                                     ),
                             )
                             .child(
-                                h_flex().gap_1p5().flex_wrap().children(
+                                h_flex().gap_2().flex_wrap().children(
                                     self.settings.exclude_patterns.iter().enumerate().map(
                                         |(ix, pat)| {
-                                            Button::new(("rm-excl", ix))
-                                                .xsmall()
-                                                .ghost()
-                                                .label(format!("{pat}  ×"))
+                                            h_flex()
+                                                .id(("rm-excl", ix))
+                                                .h(px(24.0))
+                                                .px_2()
+                                                .gap_2()
+                                                .items_center()
+                                                .rounded_sm()
+                                                .border_1()
+                                                .border_color(p.border)
+                                                .cursor_pointer()
+                                                .text_xs()
+                                                .text_color(p.text_secondary)
+                                                .hover(|s| s.bg(p.bg_row_hover))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.remove_exclusion(ix, cx);
                                                 }))
+                                                .child(pat.clone())
+                                                .child(d2_icon("x", 12.0, p.text_muted))
                                         },
                                     ),
                                 ),
                             ),
                     )
+                    // Volumes section
                     .child(
                         v_flex()
-                            .p_4()
-                            .rounded_lg()
-                            .bg(p.bg_panel)
-                            .border_1()
+                            .py_4()
+                            .gap_3()
+                            .border_b_1()
                             .border_color(p.border)
-                            .gap_2p5()
                             .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child(format!(
-                                        "Indexed Volumes ({active_count} items · {} RAM)",
-                                        format_bytes(mem_bytes as u64)
-                                    )),
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .child(section_label("Volumes", p))
+                                    .child(
+                                        div().text_xs().text_color(p.text_muted).child(format!(
+                                            "{active_count} items  {}",
+                                            format_bytes(mem_bytes as u64)
+                                        )),
+                                    ),
                             )
                             .children(volumes.into_iter().map(|v| {
                                 h_flex()
+                                    .h(px(32.0))
                                     .justify_between()
-                                    .p_2()
-                                    .rounded_md()
-                                    .bg(p.bg_elevated)
+                                    .items_center()
                                     .text_xs()
                                     .child(
-                                        div()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .child(format!("{}  ({})", v.label, v.root_path)),
+                                        h_flex()
+                                            .gap_2()
+                                            .items_center()
+                                            .child(d2_icon("hard-drive", 14.0, p.text_muted))
+                                            .child(
+                                                div()
+                                                    .text_color(p.text_primary)
+                                                    .child(v.label),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(p.text_muted)
+                                                    .child(v.root_path),
+                                            ),
                                     )
                                     .child(
                                         div()
-                                            .text_color(if v.is_ntfs {
-                                                p.emerald
-                                            } else {
-                                                p.azure
-                                            })
+                                            .text_color(p.text_secondary)
                                             .child(if v.is_ntfs {
                                                 format!(
-                                                    "NTFS USN · {} items · JID 0x{:X}",
+                                                    "NTFS  {}  0x{:X}",
                                                     v.entry_count, v.usn_journal_id
                                                 )
                                             } else {
-                                                format!("FS Watch · {} items", v.entry_count)
+                                                format!("FS  {}", v.entry_count)
                                             }),
                                     )
-                            }))
+                            })),
+                    )
+                    // System actions
+                    .child(
+                        v_flex()
+                            .py_4()
+                            .gap_3()
+                            .child(section_label("System", p))
                             .child(
                                 h_flex()
                                     .gap_2()
-                                    .pt_1()
+                                    .flex_wrap()
                                     .child(
-                                        Button::new("cfg-startup")
-                                            .small()
-                                            .when(self.startup_enabled, |b| b.primary())
-                                            .when(!self.startup_enabled, |b| b.ghost())
-                                            .label(if self.startup_enabled {
-                                                "Windows Startup: ON"
+                                        toolbar_btn(
+                                            "cfg-startup",
+                                            "power",
+                                            if self.startup_enabled {
+                                                "Startup On"
                                             } else {
-                                                "Windows Startup: OFF"
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                let next = !this.startup_enabled;
-                                                if azurch_win32::set_startup_enabled(next).is_ok() {
-                                                    this.startup_enabled = next;
-                                                    cx.notify();
-                                                }
-                                            })),
+                                                "Startup Off"
+                                            },
+                                            self.startup_enabled,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let next = !this.startup_enabled;
+                                            if azurch_win32::set_startup_enabled(next).is_ok() {
+                                                this.startup_enabled = next;
+                                                cx.notify();
+                                            }
+                                        })),
                                     )
                                     .child(
-                                        Button::new("cfg-reindex")
-                                            .small()
-                                            .primary()
-                                            .label("Rebuild Index Now")
+                                        toolbar_btn("cfg-reindex", "refresh-cw", "Rebuild", false, p)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.rebuild_index_now(cx);
                                             })),
                                     )
                                     .child(
-                                        Button::new("cfg-save-snap")
-                                            .small()
-                                            .ghost()
-                                            .label("Save Snapshot")
+                                        toolbar_btn("cfg-save-snap", "save", "Save Snapshot", false, p)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.engine.save_snapshot_now();
-                                                this.status_note =
-                                                    "Index snapshot saved".to_string();
+                                                this.status_note = "Snapshot saved".to_string();
                                                 cx.notify();
                                             })),
                                     )
                                     .child(
-                                        Button::new("cfg-clear-hist")
-                                            .small()
-                                            .ghost()
-                                            .label("Clear History")
+                                        toolbar_btn("cfg-clear-hist", "trash", "Clear History", false, p)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.settings.recent_queries.clear();
                                                 this.settings.frecency.clear();
                                                 this.settings.save();
-                                                this.status_note =
-                                                    "Cleared search & frecency history".to_string();
+                                                this.status_note = "History cleared".to_string();
                                                 cx.notify();
                                             })),
                                     ),
@@ -2646,18 +2719,18 @@ impl AzurchApp {
             .iter()
             .map(|v| {
                 if v.is_ntfs {
-                    format!("{} [NTFS]", v.root_path)
+                    format!("{} NTFS", v.root_path)
                 } else {
                     v.root_path.clone()
                 }
             })
             .collect::<Vec<_>>()
-            .join(" · ");
+            .join("  ");
 
         h_flex()
             .w_full()
+            .h(px(28.0))
             .px_4()
-            .py_1p5()
             .items_center()
             .justify_between()
             .bg(p.bg_panel)
@@ -2667,21 +2740,17 @@ impl AzurchApp {
             .text_color(p.text_muted)
             .child(
                 h_flex()
-                    .gap_3()
+                    .gap_4()
                     .child(
                         div()
                             .text_color(p.text_secondary)
                             .child(format!("{active_count} items")),
                     )
-                    .child(div().child(format!("{} RAM", format_bytes(mem_bytes as u64))))
+                    .child(div().child(format_bytes(mem_bytes as u64)))
                     .child(div().child(self.status_note.clone()))
                     .when(!vol_summary.is_empty(), |el| el.child(div().child(vol_summary))),
             )
-            .child(
-                div().child(
-                    "↑↓ Nav · Enter Open · F3 Quick Look · Ctrl+T Tab · Ctrl+E Export · Alt+Space Summon",
-                ),
-            )
+            .child(div().child("Enter Open  F3 Quick Look  Ctrl+T Tab  Ctrl+E CSV  Alt+Space Summon"))
     }
 }
 
@@ -2700,7 +2769,7 @@ impl Render for AzurchApp {
             .on_mouse_move(cx.listener(|this, ev: &MouseMoveEvent, _, cx| {
                 if this.dragging_splitter {
                     let delta = this.drag_start_x - f32::from(ev.position.x);
-                    let next_w = (this.drag_start_w + delta).clamp(260.0, 680.0);
+                    let next_w = (this.drag_start_w + delta).clamp(256.0, 640.0);
                     this.settings.preview_width = next_w;
                     this.preview_anim = PanelAnimator::new(next_w);
                     cx.notify();
@@ -2757,16 +2826,98 @@ impl Render for AzurchApp {
     }
 }
 
+fn toolbar_btn(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: AzurchPalette,
+) -> Stateful<Div> {
+    let icon_color = if active { p.accent } else { p.text_secondary };
+    let text_color = if active {
+        p.text_primary
+    } else {
+        p.text_secondary
+    };
+    h_flex()
+        .id(id)
+        .h(px(28.0))
+        .px_2()
+        .gap_2()
+        .items_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_xs()
+        .when(active, |el| el.bg(p.bg_row_selected))
+        .hover(|s| s.bg(p.bg_row_hover).text_color(p.text_primary))
+        .child(d2_icon(icon_name, 14.0, icon_color))
+        .child(div().text_color(text_color).child(label.into()))
+}
+
+fn icon_btn(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    active: bool,
+    p: AzurchPalette,
+) -> Stateful<Div> {
+    let color = if active { p.accent } else { p.text_secondary };
+    div()
+        .id(id)
+        .w(px(28.0))
+        .h(px(28.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .when(active, |el| el.bg(p.bg_row_selected))
+        .hover(|s| s.bg(p.bg_row_hover))
+        .child(d2_icon(icon_name, 14.0, color))
+}
+
+fn seg_btn(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    active: bool,
+    p: AzurchPalette,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .h(px(28.0))
+        .px_3()
+        .flex()
+        .items_center()
+        .rounded_sm()
+        .cursor_pointer()
+        .text_xs()
+        .border_1()
+        .border_color(p.border)
+        .when(active, |el| {
+            el.bg(p.bg_row_selected)
+                .text_color(p.text_primary)
+                .font_weight(FontWeight::MEDIUM)
+        })
+        .when(!active, |el| {
+            el.text_color(p.text_secondary)
+                .hover(|s| s.bg(p.bg_row_hover))
+        })
+        .child(label.into())
+}
+
+fn section_label(label: &'static str, p: AzurchPalette) -> impl IntoElement {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(p.text_secondary)
+        .child(label)
+}
+
 fn render_highlighted_name(
     name: &str,
     ranges: &[(usize, usize)],
     p: AzurchPalette,
 ) -> impl IntoElement {
-    let base = div()
-        .w(px(250.0))
-        .pr_2()
-        .truncate()
-        .font_weight(FontWeight::MEDIUM);
+    let base = div().w(px(256.0)).pr_2().truncate();
 
     if let Some(&(start, end)) = ranges.first() {
         if start < end
@@ -2782,8 +2933,8 @@ fn render_highlighted_name(
                     .child(div().text_color(p.text_primary).child(before))
                     .child(
                         div()
-                            .text_color(p.azure)
-                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.accent)
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(matched),
                     )
                     .child(div().text_color(p.text_primary).child(after)),
@@ -2803,14 +2954,11 @@ fn is_image_ext(ext: &str) -> bool {
 
 fn meta_row(label: &str, value: &str, p: AzurchPalette) -> impl IntoElement {
     h_flex()
+        .h(px(20.0))
         .justify_between()
+        .items_center()
         .child(div().text_color(p.text_muted).child(label.to_string()))
-        .child(
-            div()
-                .text_color(p.text_primary)
-                .font_weight(FontWeight::MEDIUM)
-                .child(value.to_string()),
-        )
+        .child(div().text_color(p.text_primary).child(value.to_string()))
 }
 
 fn read_text_preview(path: &str) -> Option<String> {

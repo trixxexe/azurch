@@ -48,8 +48,8 @@ impl RowDensity {
 
     pub fn row_height_px(self) -> f32 {
         match self {
-            Self::Compact => 26.0,
-            Self::Default => 30.0,
+            Self::Compact => 24.0,
+            Self::Default => 28.0,
             Self::Relaxed => 36.0,
         }
     }
@@ -60,7 +60,7 @@ impl RowDensity {
 pub struct AzurchSettings {
     pub theme: ThemeKind,
     pub density: RowDensity,
-    /// UI zoom percent (80..=150), applied via `window.set_rem_size`.
+    /// UI zoom percent (80..=140), applied via `window.set_rem_size`.
     pub ui_scale: u32,
     pub show_preview: bool,
     pub preview_width: f32,
@@ -81,7 +81,7 @@ impl Default for AzurchSettings {
             density: RowDensity::Default,
             ui_scale: 100,
             show_preview: true,
-            preview_width: 380.0,
+            preview_width: 360.0,
             case_sensitive: false,
             exclude_noisy: true,
             exclude_patterns: vec![
