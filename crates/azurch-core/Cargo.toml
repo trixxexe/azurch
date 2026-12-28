@@ -6,7 +6,6 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
-thiserror.workspace = true
 tracing.workspace = true
 rayon.workspace = true
 memchr.workspace = true
@@ -19,7 +18,6 @@ bincode.workspace = true
 jwalk.workspace = true
 notify.workspace = true
 chrono.workspace = true
-sha2.workspace = true
 dirs.workspace = true
 
 [target.'cfg(windows)'.dependencies]

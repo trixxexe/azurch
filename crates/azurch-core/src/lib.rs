@@ -68,7 +68,63 @@ impl AzurchEngine {
                     if custom_roots.is_empty() {
                         let ntfs_vols = ntfs::discover_ntfs_volumes();
                         if !ntfs_vols.is_empty() {
-                            // Reset index before fresh MFT sweep
+                            let existing_vols = index.read().volumes.clone();
+                            let can_catch_up = !existing_vols.is_empty()
+                                && ntfs_vols.iter().all(|nv| {
+                                    existing_vols.iter().any(|ev| {
+                                        ev.is_ntfs
+                                            && ev.root_path == nv.root_path
+                                            && ev.usn_journal_id != 0
+                                    })
+                                });
+
+                            if can_catch_up {
+                                let mut all_ok = true;
+                                for vol in &ntfs_vols {
+                                    if let Some(ev) = existing_vols
+                                        .iter()
+                                        .find(|ev| ev.root_path == vol.root_path)
+                                    {
+                                        match ntfs::catch_up_ntfs_volume(
+                                            &index,
+                                            vol,
+                                            ev.id,
+                                            ev.usn_journal_id,
+                                            ev.next_usn,
+                                        ) {
+                                            Ok(new_usn) => {
+                                                ntfs::spawn_usn_watcher(
+                                                    Arc::clone(&index),
+                                                    vol.clone(),
+                                                    ev.id,
+                                                    ev.usn_journal_id,
+                                                    new_usn,
+                                                    Arc::clone(&stop),
+                                                    Some(tx.clone()),
+                                                );
+                                            }
+                                            Err(e) => {
+                                                warn!("USN catch-up failed ({}), doing full MFT scan", e);
+                                                all_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if all_ok {
+                                    let total = index.read().active_count;
+                                    let _ = tx.send(IndexEvent::ScanFinished {
+                                        root: "Snapshot + USN".into(),
+                                        count: total,
+                                        elapsed_ms: 0,
+                                        is_ntfs: true,
+                                    });
+                                    let _ = snapshot::save_snapshot(&index.read(), &snap_path);
+                                    return;
+                                }
+                            }
+
+                            // Full MFT sweep when no valid snapshot exists
                             *index.write() = FileIndex::with_capacity(262_144);
                             for vol in ntfs_vols {
                                 match ntfs::index_ntfs_volume(&index, &vol, Some(&tx)) {

@@ -9,13 +9,10 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-authors = ["Azurch Contributors"]
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/trixxexe/azurch"
 
 [workspace.dependencies]
 anyhow = "1.0"
-thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 rayon = "1.10"

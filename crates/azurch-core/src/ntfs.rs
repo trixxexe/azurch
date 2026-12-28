@@ -335,6 +335,133 @@ mod imp {
         Ok((volume_idx, journal.UsnJournalID, journal.NextUsn, total))
     }
 
+    /// Replays only the USN Journal delta since `saved_next_usn` if `saved_journal_id` still matches.
+    /// Returns `Ok(new_next_usn)` on success, or `Err` if a full MFT rescan is needed.
+    pub fn catch_up_ntfs_volume(
+        index: &Arc<RwLock<FileIndex>>,
+        vol: &NtfsVolume,
+        volume_idx: u16,
+        saved_journal_id: u64,
+        saved_next_usn: i64,
+    ) -> Result<i64> {
+        let handle = open_volume_handle(&vol.volume_device_path)?;
+        let mut journal = USN_JOURNAL_DATA_V0::default();
+        let mut bytes_returned = 0u32;
+        unsafe {
+            DeviceIoControl(
+                handle.0,
+                FSCTL_QUERY_USN_JOURNAL,
+                None,
+                0,
+                Some((&mut journal as *mut USN_JOURNAL_DATA_V0).cast()),
+                std::mem::size_of::<USN_JOURNAL_DATA_V0>() as u32,
+                Some(&mut bytes_returned),
+                None,
+            )
+        }
+        .context("FSCTL_QUERY_USN_JOURNAL failed")?;
+
+        if journal.UsnJournalID != saved_journal_id || saved_next_usn < journal.FirstUsn {
+            bail!("USN Journal ID or cursor expired; full MFT scan required");
+        }
+
+        let mut cursor = saved_next_usn;
+        let mut buffer = vec![0u8; 256 * 1024];
+        let reason_mask = USN_REASON_FILE_CREATE
+            | USN_REASON_FILE_DELETE
+            | USN_REASON_RENAME_NEW_NAME
+            | USN_REASON_RENAME_OLD_NAME
+            | USN_REASON_DATA_OVERWRITE
+            | USN_REASON_DATA_EXTEND
+            | USN_REASON_CLOSE;
+
+        while cursor < journal.NextUsn {
+            let read_data = READ_USN_JOURNAL_DATA_V0 {
+                StartUsn: cursor,
+                ReasonMask: reason_mask,
+                ReturnOnlyOnClose: 0,
+                Timeout: 0,
+                BytesToWaitFor: 0,
+                UsnJournalID: saved_journal_id,
+            };
+            let mut returned = 0u32;
+            let ok = unsafe {
+                DeviceIoControl(
+                    handle.0,
+                    FSCTL_READ_USN_JOURNAL,
+                    Some((&read_data as *const READ_USN_JOURNAL_DATA_V0).cast()),
+                    std::mem::size_of::<READ_USN_JOURNAL_DATA_V0>() as u32,
+                    Some(buffer.as_mut_ptr().cast()),
+                    buffer.len() as u32,
+                    Some(&mut returned),
+                    None,
+                )
+            };
+            if ok.is_err() || returned <= 8 {
+                break;
+            }
+            let next_usn = i64::from_le_bytes(buffer[0..8].try_into().unwrap());
+            let mut offset = 8usize;
+            let mut idx = index.write();
+            while offset + std::mem::size_of::<USN_RECORD_V2>() <= returned as usize {
+                let rec = unsafe { &*(buffer.as_ptr().add(offset) as *const USN_RECORD_V2) };
+                if rec.RecordLength == 0 {
+                    break;
+                }
+                if (rec.Reason & USN_REASON_FILE_DELETE) != 0 {
+                    idx.mark_deleted(volume_idx, rec.FileReferenceNumber);
+                } else if (rec.Reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME)) != 0
+                {
+                    let name_len_bytes = rec.FileNameLength as usize;
+                    let name_offset = offset + rec.FileNameOffset as usize;
+                    if name_offset + name_len_bytes <= returned as usize && name_len_bytes > 0 {
+                        let utf16_slice = unsafe {
+                            std::slice::from_raw_parts(
+                                buffer.as_ptr().add(name_offset) as *const u16,
+                                name_len_bytes / 2,
+                            )
+                        };
+                        let name = OsString::from_wide(utf16_slice)
+                            .to_string_lossy()
+                            .into_owned();
+                        let parent_id = idx
+                            .frn_map
+                            .get(&(volume_idx, rec.ParentFileReferenceNumber))
+                            .copied()
+                            .unwrap_or(FileId::NONE);
+                        let mut flags = 0u8;
+                        if (rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY.0) != 0 {
+                            flags |= EntryFlags::DIR;
+                        }
+                        if (rec.FileAttributes & FILE_ATTRIBUTE_HIDDEN.0) != 0 {
+                            flags |= EntryFlags::HIDDEN;
+                        }
+                        idx.upsert(
+                            volume_idx,
+                            rec.FileReferenceNumber,
+                            parent_id,
+                            &name,
+                            0,
+                            0,
+                            flags,
+                        );
+                    }
+                }
+                offset += rec.RecordLength as usize;
+            }
+            if next_usn <= cursor {
+                break;
+            }
+            cursor = next_usn;
+        }
+
+        if let Some(v) = index.write().volumes.get_mut(volume_idx as usize) {
+            v.next_usn = cursor;
+        }
+        info!("USN catch-up on {} complete (next_usn={})", vol.root_path, cursor);
+        Ok(cursor)
+    }
+
     /// Spawns a background thread that tails the NTFS USN Journal for real-time updates.
     pub fn spawn_usn_watcher(
         index: Arc<RwLock<FileIndex>>,

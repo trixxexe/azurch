@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,13 +60,17 @@ impl RowDensity {
 pub struct AzurchSettings {
     pub theme: ThemeKind,
     pub density: RowDensity,
-    /// UI zoom percent (80..=150), applied via `window.set_content_zoom`.
+    /// UI zoom percent (80..=150), applied via `window.set_rem_size`.
     pub ui_scale: u32,
     pub show_preview: bool,
     pub preview_width: f32,
     pub case_sensitive: bool,
+    pub exclude_noisy: bool,
+    pub exclude_patterns: Vec<String>,
     pub max_results: usize,
     pub recent_queries: Vec<String>,
+    pub pinned_paths: Vec<String>,
+    pub frecency: HashMap<String, u32>,
     pub custom_roots: Vec<String>,
 }
 
@@ -78,8 +83,17 @@ impl Default for AzurchSettings {
             show_preview: true,
             preview_width: 380.0,
             case_sensitive: false,
+            exclude_noisy: true,
+            exclude_patterns: vec![
+                "node_modules".into(),
+                ".git".into(),
+                "target".into(),
+                "$Recycle.Bin".into(),
+            ],
             max_results: 5000,
             recent_queries: Vec::new(),
+            pinned_paths: Vec::new(),
+            frecency: HashMap::new(),
             custom_roots: Vec::new(),
         }
     }
@@ -119,5 +133,27 @@ impl AzurchSettings {
         self.recent_queries.retain(|existing| existing != q);
         self.recent_queries.insert(0, q.to_string());
         self.recent_queries.truncate(12);
+    }
+
+    pub fn toggle_pin(&mut self, path: &str) -> bool {
+        if let Some(pos) = self.pinned_paths.iter().position(|p| p == path) {
+            self.pinned_paths.remove(pos);
+            false
+        } else {
+            self.pinned_paths.insert(0, path.to_string());
+            true
+        }
+    }
+
+    pub fn is_pinned(&self, path: &str) -> bool {
+        self.pinned_paths.iter().any(|p| p == path)
+    }
+
+    pub fn bump_frecency(&mut self, path: &str) {
+        let entry = self.frecency.entry(path.to_string()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        if self.frecency.len() > 2000 {
+            self.frecency.retain(|_, v| *v > 1);
+        }
     }
 }

@@ -246,7 +246,7 @@ mod imp {
                         return false;
                     }
                     // Keep handle alive for process lifetime
-                    std::mem::forget(handle);
+                    let _ = handle;
                     true
                 }
                 Err(_) => true,
@@ -262,7 +262,6 @@ mod imp {
             .spawn(move || unsafe {
                 let mods = HOT_KEY_MODIFIERS(MOD_ALT.0 | MOD_NOREPEAT.0);
                 if RegisterHotKey(None, HOTKEY_ID_TOGGLE, mods, VK_SPACE).is_err() {
-                    tracing::warn!("Could not register Alt+Space global hotkey");
                     return;
                 }
                 let mut msg = MSG::default();
@@ -276,6 +275,91 @@ mod imp {
             })
             .ok();
         rx
+    }
+
+    /// Spawns a native Windows system tray icon that summons Azurch on click.
+    pub fn start_system_tray() {
+        use windows::Win32::UI::Shell::{
+            Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DispatchMessageW, LoadIconW, RegisterClassW,
+            TranslateMessage, HWND_MESSAGE, IDI_APPLICATION, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+            WM_USER, WNDCLASSW,
+        };
+
+        const TRAY_MSG: u32 = WM_USER + 0x41;
+
+        unsafe extern "system" fn tray_wnd_proc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: windows::Win32::Foundation::WPARAM,
+            lparam: windows::Win32::Foundation::LPARAM,
+        ) -> windows::Win32::Foundation::LRESULT {
+            if msg == TRAY_MSG {
+                let ev = lparam.0 as u32;
+                if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                    summon_azurch_window();
+                }
+                return windows::Win32::Foundation::LRESULT(0);
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+
+        std::thread::Builder::new()
+            .name("azurch-tray".to_string())
+            .spawn(move || unsafe {
+                let class_name = to_wide("AzurchTrayMsgWindow");
+                let wc = WNDCLASSW {
+                    lpfnWndProc: Some(tray_wnd_proc),
+                    lpszClassName: PCWSTR(class_name.as_ptr()),
+                    ..Default::default()
+                };
+                RegisterClassW(&wc);
+
+                let Ok(hwnd) = CreateWindowExW(
+                    Default::default(),
+                    PCWSTR(class_name.as_ptr()),
+                    PCWSTR(class_name.as_ptr()),
+                    Default::default(),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    None,
+                ) else {
+                    return;
+                };
+
+                let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+                let mut nid = NOTIFYICONDATAW {
+                    cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+                    hWnd: hwnd,
+                    uID: 1,
+                    uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
+                    uCallbackMessage: TRAY_MSG,
+                    hIcon: icon,
+                    ..Default::default()
+                };
+
+                let tip = to_wide("Azurch — Press Alt+Space to search");
+                let copy_len = tip.len().min(nid.szTip.len());
+                nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
+
+                let _ = Shell_NotifyIconW(NIM_ADD, &nid);
+
+                let mut msg = MSG::default();
+                while GetMessageW(&mut msg, Some(hwnd), 0, 0).as_bool() {
+                    let _ = TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+
+                let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
+            })
+            .ok();
     }
 }
 
@@ -342,6 +426,8 @@ mod imp {
         let (_tx, rx) = unbounded();
         rx
     }
+
+    pub fn start_system_tray() {}
 }
 
 pub use imp::*;

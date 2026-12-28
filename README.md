@@ -1,28 +1,28 @@
 # Azurch (Azure Search)
 
-An ultra-fast, native Windows file & content searcher built in **Rust** with **GPUI Kit** (120fps GPU-accelerated UI, inspired by [Argus](https://github.com/Ray-lea/Argus)) and direct **NTFS MFT + USN Journal** Win32 APIs.
+A native, GPU-accelerated Windows file & content searcher built in **Rust** with **GPUI Kit** and direct **NTFS MFT + USN Journal** Win32 APIs.
 
-## Highlights
+## Features
 
-- **Instant NTFS MFT Indexing**: Streams the Master File Table (`FSCTL_ENUM_USN_DATA`) on fixed NTFS volumes to index millions of files in seconds.
-- **Zero-Idle-CPU USN Journal Watcher**: Tails `FSCTL_READ_USN_JOURNAL` in real time so creates, deletes, and renames appear immediately.
-- **Compact Arena Memory Model**: Flat `FileEntry` records + packed UTF-8 name arena + FRN hash map (~32 bytes per entry metadata, zero per-file heap allocations).
-- **Everything-Style Query Syntax**:
-  - Space = `AND`, `|` = `OR`, `!` = `NOT`, `"exact phrase"`
-  - `ext:rs;toml;md` — filter by extensions
-  - `size:>10mb`, `size:100kb..5mb` — filter by file size
-  - `dm:today`, `dm:7d` — filter by modified date
-  - `path:src\` — match parent path
-  - `file:` / `folder:` / `empty:` — type filters
+- **NTFS MFT + Incremental USN Journal:** Streams the Master File Table (`FSCTL_ENUM_USN_DATA`), replays only USN Journal deltas on warm restarts, and tails `FSCTL_READ_USN_JOURNAL` in real time.
+- **Compact Arena Index:** Flat `FileEntry` records + packed UTF-8 name arena + FRN hash map with zero per-file heap allocations.
+- **Everything-Style Query Engine:**
+  - `AND` (space), `OR` (`|`), `NOT` (`!`), `"exact phrase"`
+  - `ext:rs;toml;md`, `size:>10mb`, `dm:today` / `dm:7d`, `path:src`, `file:` / `folder:` / `empty:`
+  - `~term` / `fz:term` — fuzzy subsequence matching
   - `/regex/` — regular expression matching
-  - `content:"TODO"` or `c:fn\ main` — parallel SIMD (`memchr::memmem` + `memmap2` + `rayon`) content search
-- **120fps Argus-Inspired GPUI Kit UI**: Obsidian dark theme with Azure accents, virtualized `uniform_list`, live split preview pane, SHA-256 inspector, and `Alt+Space` global hotkey.
-- **Cross-Platform Fallback**: Uses `jwalk` + `notify` on Linux/macOS or non-NTFS volumes.
+  - `content:"TODO"` / `c:fn\ main` — async parallel SIMD (`memchr::memmem` + `memmap2` + `rayon`) content search
+- **120fps GPUI Kit Interface:**
+  - Multi-tab search (`Ctrl+T` / `Ctrl+W`), folder scoping, pinned items, and frecency ranking
+  - Virtualized `uniform_list` + Media Grid thumbnail view + Quick Look modal (`F3`)
+  - Draggable preview splitter with 167ms cubic ease-out animation, image thumbnails, SHA-256, and Windows Restart Manager file lock detection
+  - 4 themes (`Azure Dark`, `Obsidian`, `Nord Slate`, `Fluent Light`), UI scale (`80%–140%`), and row density customization
+  - Native Windows `Alt+Space` global hotkey, single-instance guard, and `Shell_NotifyIconW` system tray
 
-## Building on Windows
+## Building
 
 ```powershell
 cargo build --release
 ```
 
-Run as Administrator for raw NTFS MFT + USN Journal access (automatically falls back to `jwalk` + `notify` if not elevated).
+Run as Administrator on Windows for raw NTFS MFT + USN Journal access (automatically falls back to `jwalk` + `notify` when not elevated).

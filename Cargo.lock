@@ -641,8 +641,6 @@ dependencies = [
  "rayon",
  "regex",
  "serde",
- "sha2 0.10.9",
- "thiserror 2.0.27",
  "tracing",
  "windows 0.101.0",
 ]
@@ -672,7 +670,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
- "tracing",
  "windows 0.101.0",
 ]
 

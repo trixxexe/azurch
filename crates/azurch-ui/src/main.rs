@@ -35,8 +35,9 @@ fn main() {
     let engine = Arc::new(AzurchEngine::new());
     engine.start_indexing(custom_roots);
 
-    // Start native Windows Alt+Space global hotkey listener (no-op on Linux/macOS)
+    // Start native Windows Alt+Space global hotkey listener & system tray (no-op on Linux/macOS)
     let hotkey_rx = azurch_win32::start_global_hotkey_listener();
+    azurch_win32::start_system_tray();
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
