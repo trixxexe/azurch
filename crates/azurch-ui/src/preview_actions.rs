@@ -6,6 +6,11 @@ use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+
+/// Safety cap for on-demand SHA-256 hashing so multi-GB images don't saturate disk I/O.
+const MAX_SHA256_BYTES: u64 = 256 * 1024 * 1024;
 
 impl AzurchApp {
     pub(crate) fn load_pinned_results(&mut self, reset_selection: bool, cx: &mut Context<Self>) {
@@ -21,6 +26,9 @@ impl AzurchApp {
             self.preview_text = None;
             self.preview_sha256 = None;
             self.preview_locks = None;
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            self.hash_gen.fetch_add(1, Ordering::Relaxed);
+            self.locks_gen = self.locks_gen.wrapping_add(1);
             cx.notify();
             return;
         }
@@ -114,6 +122,8 @@ impl AzurchApp {
         self.preview_sha256 = None;
         self.preview_locks = None;
         self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.hash_gen.fetch_add(1, Ordering::Relaxed);
+        self.locks_gen = self.locks_gen.wrapping_add(1);
         let request_gen = self.preview_gen;
         self.list_scroll.scroll_to_item(idx, ScrollStrategy::Top);
 
@@ -144,6 +154,8 @@ impl AzurchApp {
         cx.notify();
     }
 
+    /// On-demand SHA-256 hashing running strictly off the UI thread, capped at
+    /// `MAX_SHA256_BYTES` and cancelled immediately when selection changes.
     pub(crate) fn compute_selected_sha256(&mut self, cx: &mut Context<Self>) {
         let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) else {
             return;
@@ -151,7 +163,15 @@ impl AzurchApp {
         if row.entry.is_dir {
             return;
         }
+        if row.entry.size > MAX_SHA256_BYTES {
+            self.status_note = "SHA-256 skipped (file > 256 MB)".to_string();
+            cx.notify();
+            return;
+        }
+
         let target_path = row.entry.full_path.clone();
+        let request_gen = self.hash_gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let hash_gen_ref = Arc::clone(&self.hash_gen);
         self.status_note = format!("Hashing {}...", row.entry.name);
         cx.notify();
 
@@ -162,9 +182,15 @@ impl AzurchApp {
                     let path = target_path.clone();
                     async move {
                         let mut f = File::open(&path).ok()?;
+                        if f.metadata().ok()?.len() > MAX_SHA256_BYTES {
+                            return None;
+                        }
                         let mut hasher = Sha256::new();
                         let mut buf = [0u8; 64 * 1024];
                         loop {
+                            if hash_gen_ref.load(Ordering::Relaxed) != request_gen {
+                                return None;
+                            }
                             let n = f.read(&mut buf).ok()?;
                             if n == 0 {
                                 break;
@@ -178,6 +204,9 @@ impl AzurchApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                if app.hash_gen.load(Ordering::Relaxed) != request_gen {
+                    return;
+                }
                 let still_selected = app
                     .selected_idx
                     .and_then(|i| app.results.get(i))
@@ -187,7 +216,7 @@ impl AzurchApp {
                     app.status_note = if app.preview_sha256.is_some() {
                         "SHA-256 computed".to_string()
                     } else {
-                        "SHA-256 failed".to_string()
+                        "SHA-256 skipped or failed".to_string()
                     };
                     cx.notify();
                 }
@@ -201,6 +230,8 @@ impl AzurchApp {
             return;
         };
         let target_path = row.entry.full_path.clone();
+        self.locks_gen = self.locks_gen.wrapping_add(1);
+        let request_gen = self.locks_gen;
         self.status_note = format!("Checking locks on {}...", row.entry.name);
         cx.notify();
 
@@ -214,6 +245,9 @@ impl AzurchApp {
                 .await;
 
             let _ = this.update(cx, |app, cx| {
+                if app.locks_gen != request_gen {
+                    return;
+                }
                 let still_selected = app
                     .selected_idx
                     .and_then(|i| app.results.get(i))

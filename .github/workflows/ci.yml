@@ -38,6 +38,12 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      - name: Enforce locked palette (no hardcoded hex outside theme.rs)
+        run: |
+          if grep -rnE 'rgb\(|rgba\(|#[0-9a-fA-F]{3,8}\b' crates/azurch-ui/src --exclude='theme.rs'; then
+            echo "::error::Hardcoded color literals found outside crates/azurch-ui/src/theme.rs"
+            exit 1
+          fi
       - name: Install Linux GPUI dependencies
         run: |
           sudo apt-get update
@@ -45,5 +51,5 @@ jobs:
       - name: Check workspace, clippy & run tests
         run: |
           cargo check --workspace
-          cargo clippy -p azurch-core -p azurch-win32 --all-targets -- -D warnings
-          cargo test -p azurch-core
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo test -p azurch-core -p azurch-ui --lib --bins

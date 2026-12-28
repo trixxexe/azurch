@@ -725,4 +725,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&snap_dir);
         assert_eq!(entries.len(), 1);
     }
+
+    #[test]
+    fn query_filters_and_binary_content_search_edge_cases() {
+        let now = chrono::Utc::now().timestamp();
+        let mut idx = FileIndex::with_capacity(16);
+        let v = idx.add_volume("/data".into(), "data".into(), false);
+        let dir_id = idx.upsert(v, 1, FileId::NONE, "logs", 0, now - 60, EntryFlags::DIR);
+        let empty_id = idx.upsert(v, 2, dir_id, "empty.txt", 0, now - 60, 0);
+        let small_id = idx.upsert(v, 3, dir_id, "small.log", 512, now - 3600, 0);
+        let med_id = idx.upsert(v, 4, dir_id, "med.log", 4096, now - 3 * 3600, 0);
+        let old_id = idx.upsert(v, 5, dir_id, "old.log", 1024 * 1024, now - 5 * 86_400, 0);
+
+        // file:, folder:, empty:
+        assert_eq!(
+            execute_query(&idx, &ParsedQuery::parse("folder:", FilterPreset::All, false), 10)
+                .total_matched,
+            1
+        );
+        assert_eq!(
+            execute_query(&idx, &ParsedQuery::parse("file:", FilterPreset::All, false), 10)
+                .total_matched,
+            4
+        );
+        let q_empty = execute_query(&idx, &ParsedQuery::parse("empty:", FilterPreset::All, false), 10);
+        assert_eq!(q_empty.total_matched, 1);
+        assert_eq!(q_empty.hits[0].id, empty_id);
+
+        // size ranges: <=, >=, open-ended ..
+        let q_range = execute_query(
+            &idx,
+            &ParsedQuery::parse("size:512b..4kb", FilterPreset::All, false),
+            10,
+        );
+        assert_eq!(q_range.total_matched, 2);
+        assert!(q_range.hits.iter().any(|h| h.id == small_id));
+        assert!(q_range.hits.iter().any(|h| h.id == med_id));
+
+        let q_ge = execute_query(
+            &idx,
+            &ParsedQuery::parse("size:>=1mb", FilterPreset::All, false),
+            10,
+        );
+        assert_eq!(q_ge.total_matched, 1);
+        assert_eq!(q_ge.hits[0].id, old_id);
+
+        // dm:2h
+        let q_2h = execute_query(&idx, &ParsedQuery::parse("dm:2h", FilterPreset::All, false), 10);
+        assert_eq!(q_2h.total_matched, 3); // dir, empty, small
+
+        // Binary file (null byte in first 4KB) and empty file must be skipped by content search
+        let tmp_dir = std::env::temp_dir().join("azurch_bin_test");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let bin_path = tmp_dir.join("blob.bin");
+        let empty_path = tmp_dir.join("empty.txt");
+        let txt_path = tmp_dir.join("real.txt");
+        std::fs::write(&bin_path, b"header\x00secret_needle_inside_binary").unwrap();
+        std::fs::write(&empty_path, b"").unwrap();
+        std::fs::write(&txt_path, b"line1\nsecret_needle_inside_text\n").unwrap();
+
+        let res = search_file_contents(
+            &[
+                (small_id, bin_path.to_string_lossy().into_owned(), 0),
+                (empty_id, empty_path.to_string_lossy().into_owned(), 0),
+                (med_id, txt_path.to_string_lossy().into_owned(), 0),
+                // Candidate declaring >32MB size must be skipped immediately
+                (
+                    old_id,
+                    txt_path.to_string_lossy().into_owned(),
+                    64 * 1024 * 1024,
+                ),
+            ],
+            "secret_needle",
+            10,
+            5,
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert_eq!(res.matches.len(), 1);
+        assert_eq!(res.matches[0].file_id, med_id);
+        assert_eq!(res.matches[0].line_number, 2);
+    }
 }

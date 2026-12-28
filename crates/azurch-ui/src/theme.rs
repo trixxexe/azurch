@@ -250,4 +250,32 @@ mod tests {
 
         assert_eq!(middle_truncate_path("short/path.rs", 32), "short/path.rs");
     }
+
+    #[test]
+    fn middle_truncate_handles_utf8_short_width_and_roots() {
+        // Multi-byte UTF-8 (CJK + accented + emoji) must never panic or split chars
+        let utf8 = "/home/用户/文档/проекты/café_résumé_🦀/notes.md";
+        let t_utf8 = middle_truncate_path(utf8, 28);
+        assert!(t_utf8.contains("..."));
+        assert!(t_utf8.ends_with("notes.md"));
+        assert!(t_utf8.chars().count() <= 28);
+
+        // Short widths (< 12) return unchanged without panicking or underflowing
+        let long_path = r"C:\Users\name\Documents\report.pdf";
+        assert_eq!(middle_truncate_path(long_path, 0), long_path);
+        assert_eq!(middle_truncate_path(long_path, 5), long_path);
+        assert_eq!(middle_truncate_path(long_path, 11), long_path);
+
+        // Exact boundary max_chars == 12
+        let t12 = middle_truncate_path(long_path, 12);
+        assert!(t12.contains("..."));
+        assert!(t12.chars().count() <= 12);
+
+        // Root & shallow paths
+        assert_eq!(middle_truncate_path("", 20), "");
+        assert_eq!(middle_truncate_path("/", 20), "/");
+        assert_eq!(middle_truncate_path(r"C:\", 20), r"C:\");
+        assert_eq!(middle_truncate_path(r"C:\file.txt", 20), r"C:\file.txt");
+        assert_eq!(middle_truncate_path("/file.txt", 20), "/file.txt");
+    }
 }

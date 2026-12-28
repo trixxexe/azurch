@@ -13,6 +13,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 pub struct AzurchApp {
@@ -41,6 +42,8 @@ pub struct AzurchApp {
     pub(crate) content_searching: bool,
     pub(crate) content_search_gen: u64,
     pub(crate) preview_gen: u64,
+    pub(crate) hash_gen: Arc<AtomicU64>,
+    pub(crate) locks_gen: u64,
     pub(crate) pinned_gen: u64,
     pub(crate) selected_idx: Option<usize>,
     pub(crate) preview_text: Option<String>,
@@ -123,6 +126,8 @@ impl AzurchApp {
             content_searching: false,
             content_search_gen: 0,
             preview_gen: 0,
+            hash_gen: Arc::new(AtomicU64::new(0)),
+            locks_gen: 0,
             pinned_gen: 0,
             selected_idx: None,
             preview_text: None,

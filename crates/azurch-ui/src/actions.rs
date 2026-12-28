@@ -105,7 +105,7 @@ impl AzurchApp {
         drop(guard);
 
         if sort_col == SortColumn::Relevance && !self.settings.frecency.is_empty() {
-            scored_rows.sort_by(|a, b| b.0.cmp(&a.0));
+            scored_rows.sort_by_key(|a| std::cmp::Reverse(a.0));
         }
         self.results = scored_rows.into_iter().map(|(_, r)| r).collect();
 
@@ -177,6 +177,10 @@ impl AzurchApp {
             self.preview_text = None;
             self.preview_sha256 = None;
             self.preview_locks = None;
+            self.preview_gen = self.preview_gen.wrapping_add(1);
+            self.hash_gen
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.locks_gen = self.locks_gen.wrapping_add(1);
         } else if let Some(prev_path) = prev_selected_path {
             if let Some(found_ix) = self
                 .results
