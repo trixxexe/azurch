@@ -9,7 +9,7 @@ use crossbeam_channel::{unbounded, Receiver, Sender};
 use index::{FileIndex, ResolvedEntry};
 use notify::RecommendedWatcher;
 use parking_lot::RwLock;
-use query::{execute_query, FilterPreset, ParsedQuery, SearchResponse};
+use query::{FilterPreset, ParsedQuery, SearchResponse};
 use scanner::{scan_directory_tree, start_notify_watcher, IndexEvent};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -140,9 +140,28 @@ impl AzurchEngine {
         case_sensitive: bool,
         limit: usize,
     ) -> SearchResponse {
+        self.search_sorted(
+            raw_query,
+            preset,
+            case_sensitive,
+            limit,
+            query::SortColumn::Relevance,
+            query::SortDirection::Desc,
+        )
+    }
+
+    pub fn search_sorted(
+        &self,
+        raw_query: &str,
+        preset: FilterPreset,
+        case_sensitive: bool,
+        limit: usize,
+        sort_col: query::SortColumn,
+        sort_dir: query::SortDirection,
+    ) -> SearchResponse {
         let parsed = ParsedQuery::parse(raw_query, preset, case_sensitive);
         let guard = self.index.read();
-        execute_query(&guard, &parsed, limit)
+        query::execute_query_sorted(&guard, &parsed, limit, sort_col, sort_dir)
     }
 
     pub fn resolve_hits(&self, response: &SearchResponse) -> Vec<ResolvedEntry> {
@@ -189,6 +208,7 @@ mod tests {
     use super::*;
     use crate::content_search::search_file_contents;
     use crate::index::{EntryFlags, FileId};
+    use crate::query::execute_query;
 
     #[test]
     fn index_query_and_content_search() {

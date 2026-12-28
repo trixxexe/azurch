@@ -1,7 +1,8 @@
-use crate::theme::{format_bytes, format_timestamp, AzurchPalette};
+use crate::settings::{AzurchSettings, RowDensity, ThemeKind};
+use crate::theme::{format_bytes, format_timestamp, AzurchPalette, PanelAnimator};
 use azurch_core::content_search::{search_file_contents, ContentMatch};
 use azurch_core::index::ResolvedEntry;
-use azurch_core::query::FilterPreset;
+use azurch_core::query::{FilterPreset, SortColumn, SortDirection};
 use azurch_core::scanner::IndexEvent;
 use azurch_core::AzurchEngine;
 use gpui_kit::component::{
@@ -18,17 +19,42 @@ use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
 
-const MAX_DISPLAY_RESULTS: usize = 5000;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Page {
+    Search,
+    LargestFiles,
+    RecentToday,
+    Settings,
+}
+
+struct ResultRow {
+    entry: ResolvedEntry,
+    match_ranges: Vec<(usize, usize)>,
+}
+
+const SYNTAX_HINTS: [(&str, &str); 8] = [
+    ("ext:rs;toml", "Filter by file extensions"),
+    ("size:>10mb", "Files larger than 10 MB"),
+    ("dm:today", "Modified in the last 24h"),
+    ("dm:7d", "Modified in the last 7 days"),
+    ("path:src", "Match parent folder path"),
+    ("content:\"TODO\"", "Parallel SIMD content search"),
+    ("folder:", "Only directories"),
+    ("!/target/", "Exclude matching term"),
+];
 
 pub struct AzurchApp {
     engine: Arc<AzurchEngine>,
+    settings: AzurchSettings,
     palette: AzurchPalette,
+    page: Page,
     search_input: Entity<InputState>,
     raw_query: String,
     preset: FilterPreset,
-    case_sensitive: bool,
-    show_preview: bool,
-    results: Vec<ResolvedEntry>,
+    sort_col: SortColumn,
+    sort_dir: SortDirection,
+    show_suggest: bool,
+    results: Vec<ResultRow>,
     total_matched: usize,
     query_elapsed_us: u64,
     content_matches: Vec<ContentMatch>,
@@ -36,6 +62,7 @@ pub struct AzurchApp {
     selected_idx: Option<usize>,
     preview_text: Option<String>,
     preview_sha256: Option<String>,
+    preview_anim: PanelAnimator,
     indexing_active: bool,
     status_note: String,
     list_scroll: UniformListScrollHandle,
@@ -45,9 +72,13 @@ pub struct AzurchApp {
 impl AzurchApp {
     pub fn new(
         engine: Arc<AzurchEngine>,
+        settings: AzurchSettings,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let palette = AzurchPalette::for_theme(settings.theme);
+        window.set_rem_size(px(16.0 * (settings.ui_scale as f32 / 100.0)));
+
         let search_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Search files, ext:rs, size:>10mb, dm:today, content:\"TODO\"...")
@@ -59,24 +90,35 @@ impl AzurchApp {
             |this, _state, event: &InputEvent, _window, cx| {
                 if let InputEvent::Change = event {
                     this.raw_query = this.search_input.read(cx).value().to_string();
+                    if this.page != Page::Search {
+                        this.page = Page::Search;
+                    }
                     this.run_search(cx);
                 }
             },
         );
 
-        // Focus search bar immediately on launch
         search_input.update(cx, |state, cx| {
             state.focus(window, cx);
         });
 
+        let initial_preview_w = if settings.show_preview {
+            settings.preview_width
+        } else {
+            0.0
+        };
+
         let mut app = Self {
             engine,
-            palette: AzurchPalette::default(),
+            settings,
+            palette,
+            page: Page::Search,
             search_input,
             raw_query: String::new(),
             preset: FilterPreset::All,
-            case_sensitive: false,
-            show_preview: true,
+            sort_col: SortColumn::Relevance,
+            sort_dir: SortDirection::Desc,
+            show_suggest: false,
             results: Vec::new(),
             total_matched: 0,
             query_elapsed_us: 0,
@@ -85,6 +127,7 @@ impl AzurchApp {
             selected_idx: None,
             preview_text: None,
             preview_sha256: None,
+            preview_anim: PanelAnimator::new(initial_preview_w),
             indexing_active: true,
             status_note: "Indexing...".to_string(),
             list_scroll: UniformListScrollHandle::new(),
@@ -150,24 +193,62 @@ impl AzurchApp {
         .detach();
     }
 
+    fn effective_query_and_sort(&self) -> (String, FilterPreset, SortColumn, SortDirection) {
+        match self.page {
+            Page::LargestFiles => (
+                "file: size:>1mb".to_string(),
+                FilterPreset::Files,
+                SortColumn::Size,
+                SortDirection::Desc,
+            ),
+            Page::RecentToday => (
+                "dm:today".to_string(),
+                FilterPreset::All,
+                SortColumn::Modified,
+                SortDirection::Desc,
+            ),
+            _ => (
+                self.raw_query.clone(),
+                self.preset,
+                self.sort_col,
+                self.sort_dir,
+            ),
+        }
+    }
+
     fn run_search(&mut self, cx: &mut Context<Self>) {
-        let resp = self.engine.search(
-            &self.raw_query,
-            self.preset,
-            self.case_sensitive,
-            MAX_DISPLAY_RESULTS,
+        let (q_str, preset, sort_col, sort_dir) = self.effective_query_and_sort();
+        let resp = self.engine.search_sorted(
+            &q_str,
+            preset,
+            self.settings.case_sensitive,
+            self.settings.max_results,
+            sort_col,
+            sort_dir,
         );
         self.total_matched = resp.total_matched;
         self.query_elapsed_us = resp.elapsed_us;
-        self.results = self.engine.resolve_hits(&resp);
+
+        let guard = self.engine.index.read();
+        self.results = resp
+            .hits
+            .iter()
+            .filter_map(|hit| {
+                guard.resolve(hit.id).map(|entry| ResultRow {
+                    entry,
+                    match_ranges: hit.match_ranges.clone(),
+                })
+            })
+            .collect();
+        drop(guard);
 
         if let Some(ref cq) = resp.content_query {
             let candidates: Vec<_> = self
                 .results
                 .iter()
-                .filter(|r| !r.is_dir)
+                .filter(|r| !r.entry.is_dir)
                 .take(1500)
-                .map(|r| (r.id, r.full_path.clone(), r.size))
+                .map(|r| (r.entry.id, r.entry.full_path.clone(), r.entry.size))
                 .collect();
             let cres = search_file_contents(&candidates, cq, 200, 5);
             self.content_matches = cres.matches;
@@ -195,10 +276,11 @@ impl AzurchApp {
         self.preview_sha256 = None;
         self.list_scroll.scroll_to_item(idx, ScrollStrategy::Top);
 
-        if self.show_preview {
-            let entry = &self.results[idx];
+        if self.settings.show_preview {
+            let entry = &self.results[idx].entry;
             if entry.is_dir {
-                self.preview_text = Some("Directory — press Enter to open in Explorer / File Manager.".into());
+                self.preview_text =
+                    Some("Directory — press Enter to open in Explorer / File Manager.".into());
             } else {
                 self.preview_text = read_text_preview(&entry.full_path);
             }
@@ -206,17 +288,89 @@ impl AzurchApp {
         cx.notify();
     }
 
+    fn toggle_sort(&mut self, col: SortColumn, cx: &mut Context<Self>) {
+        if self.sort_col == col {
+            self.sort_dir = match self.sort_dir {
+                SortDirection::Asc => SortDirection::Desc,
+                SortDirection::Desc => SortDirection::Asc,
+            };
+        } else {
+            self.sort_col = col;
+            self.sort_dir = match col {
+                SortColumn::Size | SortColumn::Modified | SortColumn::Relevance => {
+                    SortDirection::Desc
+                }
+                SortColumn::Name | SortColumn::Extension => SortDirection::Asc,
+            };
+        }
+        self.run_search(cx);
+    }
+
+    fn toggle_preview(&mut self, cx: &mut Context<Self>) {
+        self.settings.show_preview = !self.settings.show_preview;
+        let target = if self.settings.show_preview {
+            self.settings.preview_width
+        } else {
+            0.0
+        };
+        self.preview_anim.animate_to(target);
+        if self.settings.show_preview {
+            if let Some(i) = self.selected_idx {
+                self.select_index(i, cx);
+            }
+        }
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn apply_syntax_snippet(&mut self, snippet: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.raw_query.trim_end().to_string();
+        let next = if current.is_empty() {
+            format!("{snippet} ")
+        } else {
+            format!("{current} {snippet} ")
+        };
+        self.search_input.update(cx, |state, cx| {
+            state.set_value(next.clone(), window, cx);
+            state.focus(window, cx);
+        });
+        self.raw_query = next;
+        self.show_suggest = false;
+        self.page = Page::Search;
+        self.run_search(cx);
+    }
+
+    fn set_theme(&mut self, theme: ThemeKind, cx: &mut Context<Self>) {
+        self.settings.theme = theme;
+        self.palette = AzurchPalette::for_theme(theme);
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn set_scale(&mut self, scale: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.ui_scale = scale.clamp(80, 150);
+        window.set_rem_size(px(16.0 * (self.settings.ui_scale as f32 / 100.0)));
+        self.settings.save();
+        cx.notify();
+    }
+
+    fn set_density(&mut self, density: RowDensity, cx: &mut Context<Self>) {
+        self.settings.density = density;
+        self.settings.save();
+        cx.notify();
+    }
+
     fn compute_selected_sha256(&mut self, cx: &mut Context<Self>) {
         let Some(idx) = self.selected_idx else {
             return;
         };
-        let Some(entry) = self.results.get(idx) else {
+        let Some(row) = self.results.get(idx) else {
             return;
         };
-        if entry.is_dir {
+        if row.entry.is_dir {
             return;
         }
-        if let Ok(mut f) = File::open(&entry.full_path) {
+        if let Ok(mut f) = File::open(&row.entry.full_path) {
             let mut hasher = Sha256::new();
             let mut buf = [0u8; 64 * 1024];
             while let Ok(n) = f.read(&mut buf) {
@@ -236,35 +390,63 @@ impl AzurchApp {
         }
     }
 
-    fn open_selected(&self) {
+    fn open_selected(&mut self) {
+        if !self.raw_query.trim().is_empty() {
+            self.settings.push_recent_query(&self.raw_query);
+            self.settings.save();
+        }
         if let Some(idx) = self.selected_idx {
-            if let Some(entry) = self.results.get(idx) {
-                let _ = azurch_win32::open_file(&entry.full_path);
+            if let Some(row) = self.results.get(idx) {
+                let _ = azurch_win32::open_file(&row.entry.full_path);
             }
         }
     }
 
     fn open_selected_folder(&self) {
         if let Some(idx) = self.selected_idx {
-            if let Some(entry) = self.results.get(idx) {
-                let _ = azurch_win32::open_containing_folder(&entry.full_path);
+            if let Some(row) = self.results.get(idx) {
+                let _ = azurch_win32::open_containing_folder(&row.entry.full_path);
+            }
+        }
+    }
+
+    fn show_selected_properties(&self) {
+        if let Some(idx) = self.selected_idx {
+            if let Some(row) = self.results.get(idx) {
+                let _ = azurch_win32::show_file_properties(&row.entry.full_path);
             }
         }
     }
 
     fn copy_selected_path(&self, cx: &mut Context<Self>) {
         if let Some(idx) = self.selected_idx {
-            if let Some(entry) = self.results.get(idx) {
-                cx.write_to_clipboard(ClipboardItem::new_string(entry.full_path.clone()));
+            if let Some(row) = self.results.get(idx) {
+                cx.write_to_clipboard(ClipboardItem::new_string(row.entry.full_path.clone()));
             }
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if event.keystroke.modifiers.control && key == "k" {
+            self.page = Page::Search;
+            self.search_input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+            return;
+        }
+        if event.keystroke.modifiers.control && key == "p" {
+            self.toggle_preview(cx);
+            return;
+        }
         match key {
+            "escape" => {
+                if self.show_suggest {
+                    self.show_suggest = false;
+                    cx.notify();
+                }
+            }
             "down" => {
-                if !self.results.is_empty() {
+                if !self.results.is_empty() && self.page != Page::Settings {
                     let next = self
                         .selected_idx
                         .map(|i| (i + 1).min(self.results.len() - 1))
@@ -273,7 +455,7 @@ impl AzurchApp {
                 }
             }
             "up" => {
-                if !self.results.is_empty() {
+                if !self.results.is_empty() && self.page != Page::Settings {
                     let prev = self
                         .selected_idx
                         .map(|i| i.saturating_sub(1))
@@ -282,10 +464,12 @@ impl AzurchApp {
                 }
             }
             "enter" => {
-                if event.keystroke.modifiers.control {
-                    self.open_selected_folder();
-                } else {
-                    self.open_selected();
+                if self.page != Page::Settings {
+                    if event.keystroke.modifiers.control {
+                        self.open_selected_folder();
+                    } else {
+                        self.open_selected();
+                    }
                 }
             }
             _ => {}
@@ -315,7 +499,7 @@ impl AzurchApp {
         h_flex()
             .w_full()
             .px_4()
-            .py_2p5()
+            .py_2()
             .items_center()
             .justify_between()
             .bg(p.bg_panel)
@@ -325,13 +509,7 @@ impl AzurchApp {
                 h_flex()
                     .gap_2p5()
                     .items_center()
-                    .child(
-                        div()
-                            .w(px(10.0))
-                            .h(px(10.0))
-                            .rounded_full()
-                            .bg(p.azure),
-                    )
+                    .child(div().w(px(10.0)).h(px(10.0)).rounded_full().bg(p.azure))
                     .child(
                         div()
                             .text_sm()
@@ -372,33 +550,39 @@ impl AzurchApp {
             )
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_1p5()
                     .items_center()
+                    .child(
+                        Button::new("syntax-toggle")
+                            .xsmall()
+                            .when(self.show_suggest, |b| b.primary())
+                            .when(!self.show_suggest, |b| b.ghost())
+                            .label("? Syntax")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.show_suggest = !this.show_suggest;
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         Button::new("case-toggle")
                             .xsmall()
-                            .when(self.case_sensitive, |b| b.primary())
-                            .when(!self.case_sensitive, |b| b.ghost())
+                            .when(self.settings.case_sensitive, |b| b.primary())
+                            .when(!self.settings.case_sensitive, |b| b.ghost())
                             .label("Aa")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.case_sensitive = !this.case_sensitive;
+                                this.settings.case_sensitive = !this.settings.case_sensitive;
+                                this.settings.save();
                                 this.run_search(cx);
                             })),
                     )
                     .child(
                         Button::new("preview-toggle")
                             .xsmall()
-                            .when(self.show_preview, |b| b.primary())
-                            .when(!self.show_preview, |b| b.ghost())
+                            .when(self.settings.show_preview, |b| b.primary())
+                            .when(!self.settings.show_preview, |b| b.ghost())
                             .label("Preview")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.show_preview = !this.show_preview;
-                                if this.show_preview {
-                                    if let Some(i) = this.selected_idx {
-                                        this.select_index(i, cx);
-                                    }
-                                }
-                                cx.notify();
+                                this.toggle_preview(cx);
                             })),
                     )
                     .child(
@@ -411,6 +595,63 @@ impl AzurchApp {
                             })),
                     ),
             )
+    }
+
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let nav_items = [
+            (Page::Search, "Search", "Instant index"),
+            (Page::LargestFiles, "Top Files", "Size > 1 MB"),
+            (Page::RecentToday, "Recent", "Modified 24h"),
+            (Page::Settings, "Settings", "Theme & scale"),
+        ];
+
+        v_flex()
+            .w(px(164.0))
+            .h_full()
+            .bg(p.bg_panel)
+            .border_r_1()
+            .border_color(p.border)
+            .p_2()
+            .gap_1()
+            .children(nav_items.into_iter().enumerate().map(|(ix, (pg, title, sub))| {
+                let active = self.page == pg;
+                h_flex()
+                    .id(("nav", ix))
+                    .w_full()
+                    .px_2p5()
+                    .py_2()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .border_l_2()
+                    .when(active, |el| {
+                        el.bg(p.bg_row_selected).border_color(p.azure)
+                    })
+                    .when(!active, |el| {
+                        el.border_color(gpui_kit::transparent_black())
+                            .hover(|s| s.bg(p.bg_row_hover))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.page = pg;
+                        if pg != Page::Settings {
+                            this.run_search(cx);
+                        } else {
+                            cx.notify();
+                        }
+                    }))
+                    .child(
+                        v_flex()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if active { p.azure } else { p.text_primary })
+                                    .child(title),
+                            )
+                            .child(div().text_xs().text_color(p.text_muted).child(sub)),
+                    )
+            }))
     }
 
     fn render_search_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -434,8 +675,8 @@ impl AzurchApp {
         v_flex()
             .w_full()
             .px_4()
-            .py_3()
-            .gap_2p5()
+            .py_2p5()
+            .gap_2()
             .bg(p.bg_canvas)
             .border_b_1()
             .border_color(p.border)
@@ -472,35 +713,114 @@ impl AzurchApp {
                             ),
                     ),
             )
-            .child(
-                h_flex()
-                    .gap_1p5()
-                    .items_center()
-                    .children(presets.into_iter().enumerate().map(|(ix, (preset, label))| {
-                        let active = self.preset == preset;
-                        Button::new(("preset", ix))
-                            .xsmall()
-                            .when(active, |b| b.primary())
-                            .when(!active, |b| b.ghost())
-                            .label(label)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.preset = preset;
-                                this.run_search(cx);
-                            }))
-                    })),
-            )
+            .when(self.show_suggest, |el| {
+                el.child(
+                    v_flex()
+                        .p_2()
+                        .rounded_md()
+                        .bg(p.bg_panel)
+                        .border_1()
+                        .border_color(p.border)
+                        .gap_1p5()
+                        .child(
+                            div()
+                                .text_xs()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(p.azure)
+                                .child("SEARCH SYNTAX — Click to insert"),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1p5()
+                                .flex_wrap()
+                                .children(SYNTAX_HINTS.into_iter().enumerate().map(
+                                    |(ix, (code, desc))| {
+                                        Button::new(("hint", ix))
+                                            .xsmall()
+                                            .ghost()
+                                            .label(format!("{code}  ({desc})"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.apply_syntax_snippet(code, window, cx);
+                                            }))
+                                    },
+                                )),
+                        )
+                        .when(!self.settings.recent_queries.is_empty(), |el| {
+                            el.child(
+                                h_flex()
+                                    .gap_1p5()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("Recent:"),
+                                    )
+                                    .children(self.settings.recent_queries.iter().take(6).enumerate().map(
+                                        |(ix, q)| {
+                                            let q_clone = q.clone();
+                                            Button::new(("recent-q", ix))
+                                                .xsmall()
+                                                .ghost()
+                                                .label(q_clone.clone())
+                                                .on_click(cx.listener(move |this, _, window, cx| {
+                                                    this.raw_query = q_clone.clone();
+                                                    this.search_input.update(cx, |s, cx| {
+                                                        s.set_value(q_clone.clone(), window, cx);
+                                                    });
+                                                    this.show_suggest = false;
+                                                    this.run_search(cx);
+                                                }))
+                                        },
+                                    )),
+                            )
+                        }),
+                )
+            })
+            .when(self.page == Page::Search, |el| {
+                el.child(
+                    h_flex()
+                        .gap_1p5()
+                        .items_center()
+                        .children(presets.into_iter().enumerate().map(|(ix, (preset, label))| {
+                            let active = self.preset == preset;
+                            Button::new(("preset", ix))
+                                .xsmall()
+                                .when(active, |b| b.primary())
+                                .when(!active, |b| b.ghost())
+                                .label(label)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preset = preset;
+                                    this.run_search(cx);
+                                }))
+                        })),
+                )
+            })
+    }
+
+    fn sort_label(&self, col: SortColumn, base: &str) -> String {
+        if self.sort_col == col {
+            let arrow = match self.sort_dir {
+                SortDirection::Asc => "▲",
+                SortDirection::Desc => "▼",
+            };
+            format!("{base} {arrow}")
+        } else {
+            base.to_string()
+        }
     }
 
     fn render_results_table(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let row_count = self.results.len();
+        let row_h = self.settings.density.row_height_px();
 
         v_flex()
             .flex_1()
             .h_full()
             .overflow_hidden()
             .child(
-                // Table header
                 h_flex()
                     .w_full()
                     .px_3()
@@ -511,11 +831,49 @@ impl AzurchApp {
                     .text_xs()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.text_muted)
-                    .child(div().w(px(46.0)).child("TYPE"))
-                    .child(div().w(px(260.0)).child("NAME"))
+                    .child(
+                        div()
+                            .id("col-type")
+                            .w(px(52.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_sort(SortColumn::Extension, cx);
+                            }))
+                            .child(self.sort_label(SortColumn::Extension, "TYPE")),
+                    )
+                    .child(
+                        div()
+                            .id("col-name")
+                            .w(px(250.0))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_sort(SortColumn::Name, cx);
+                            }))
+                            .child(self.sort_label(SortColumn::Name, "NAME")),
+                    )
                     .child(div().flex_1().child("PATH"))
-                    .child(div().w(px(90.0)).text_right().child("SIZE"))
-                    .child(div().w(px(130.0)).text_right().child("MODIFIED")),
+                    .child(
+                        div()
+                            .id("col-size")
+                            .w(px(90.0))
+                            .text_right()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_sort(SortColumn::Size, cx);
+                            }))
+                            .child(self.sort_label(SortColumn::Size, "SIZE")),
+                    )
+                    .child(
+                        div()
+                            .id("col-mod")
+                            .w(px(130.0))
+                            .text_right()
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_sort(SortColumn::Modified, cx);
+                            }))
+                            .child(self.sort_label(SortColumn::Modified, "MODIFIED")),
+                    ),
             )
             .child(if row_count == 0 {
                 div()
@@ -531,11 +889,12 @@ impl AzurchApp {
                 uniform_list(
                     "azurch-results",
                     row_count,
-                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                    cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                         let p = this.palette;
                         let mut items = Vec::with_capacity(range.len());
                         for ix in range {
-                            let entry = &this.results[ix];
+                            let row = &this.results[ix];
+                            let entry = &row.entry;
                             let selected = this.selected_idx == Some(ix);
                             let (badge_text, badge_color) = this.badge_for_entry(entry);
                             let size_str = if entry.is_dir {
@@ -549,7 +908,7 @@ impl AzurchApp {
                                 h_flex()
                                     .id(("row", ix))
                                     .w_full()
-                                    .h(px(30.0))
+                                    .h(px(row_h))
                                     .px_3()
                                     .items_center()
                                     .text_xs()
@@ -569,29 +928,23 @@ impl AzurchApp {
                                         }
                                     }))
                                     .child(
-                                        div()
-                                            .w(px(46.0))
-                                            .child(
-                                                div()
-                                                    .px_1()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(p.bg_elevated)
-                                                    .text_color(badge_color)
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_xs()
-                                                    .child(badge_text),
-                                            ),
+                                        div().w(px(52.0)).child(
+                                            div()
+                                                .px_1()
+                                                .py_0p5()
+                                                .rounded_sm()
+                                                .bg(p.bg_elevated)
+                                                .text_color(badge_color)
+                                                .font_weight(FontWeight::BOLD)
+                                                .text_xs()
+                                                .child(badge_text),
+                                        ),
                                     )
-                                    .child(
-                                        div()
-                                            .w(px(260.0))
-                                            .pr_2()
-                                            .truncate()
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.text_primary)
-                                            .child(entry.name.clone()),
-                                    )
+                                    .child(render_highlighted_name(
+                                        &entry.name,
+                                        &row.match_ranges,
+                                        p,
+                                    ))
                                     .child(
                                         div()
                                             .flex_1()
@@ -629,9 +982,10 @@ impl AzurchApp {
     fn render_preview_pane(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let selected = self.selected_idx.and_then(|i| self.results.get(i));
+        let width = self.preview_anim.value;
 
         v_flex()
-            .w(px(380.0))
+            .w(px(width))
             .h_full()
             .bg(p.bg_panel)
             .border_l_1()
@@ -639,7 +993,8 @@ impl AzurchApp {
             .p_3()
             .gap_3()
             .overflow_hidden()
-            .when_some(selected, |el, entry| {
+            .when_some(selected, |el, row| {
+                let entry = &row.entry;
                 el.child(
                     v_flex()
                         .gap_1()
@@ -674,14 +1029,27 @@ impl AzurchApp {
                                 .xsmall()
                                 .ghost()
                                 .label("Folder")
-                                .on_click(cx.listener(|this, _, _, _| this.open_selected_folder())),
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.open_selected_folder();
+                                })),
                         )
                         .child(
                             Button::new("act-copy")
                                 .xsmall()
                                 .ghost()
                                 .label("Copy Path")
-                                .on_click(cx.listener(|this, _, _, cx| this.copy_selected_path(cx))),
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.copy_selected_path(cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("act-props")
+                                .xsmall()
+                                .ghost()
+                                .label("Props")
+                                .on_click(cx.listener(|this, _, _, _| {
+                                    this.show_selected_properties();
+                                })),
                         )
                         .child(
                             Button::new("act-hash")
@@ -708,11 +1076,7 @@ impl AzurchApp {
                             &format_timestamp(entry.modified_secs),
                             p,
                         ))
-                        .child(meta_row(
-                            "FRN / ID",
-                            &format!("0x{:X}", entry.frn),
-                            p,
-                        ))
+                        .child(meta_row("FRN / ID", &format!("0x{:X}", entry.frn), p))
                         .when_some(self.preview_sha256.as_ref(), |el, hash| {
                             el.child(meta_row("SHA-256", &hash[..24], p))
                         }),
@@ -778,6 +1142,160 @@ impl AzurchApp {
             })
     }
 
+    fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette;
+        let scales = [80u32, 90, 100, 110, 125, 140];
+
+        v_flex()
+            .flex_1()
+            .h_full()
+            .p_6()
+            .gap_5()
+            .bg(p.bg_canvas)
+            .child(
+                v_flex()
+                    .gap_1()
+                    .child(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(p.text_primary)
+                            .child("Appearance & Customizations"),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(p.text_muted)
+                            .child(format!(
+                                "Saved automatically to {}",
+                                AzurchSettings::config_path().display()
+                            )),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(p.bg_panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Theme"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .flex_wrap()
+                            .children(ThemeKind::ALL.into_iter().enumerate().map(|(ix, kind)| {
+                                let active = self.settings.theme == kind;
+                                Button::new(("theme-btn", ix))
+                                    .small()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.ghost())
+                                    .label(kind.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_theme(kind, cx);
+                                    }))
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(p.bg_panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("UI Scale & Row Density"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_xs().text_color(p.text_secondary).child("Zoom:"))
+                            .children(scales.into_iter().enumerate().map(|(ix, sc)| {
+                                let active = self.settings.ui_scale == sc;
+                                Button::new(("scale-btn", ix))
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.ghost())
+                                    .label(format!("{sc}%"))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.set_scale(sc, window, cx);
+                                    }))
+                            })),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(div().text_xs().text_color(p.text_secondary).child("Density:"))
+                            .children(RowDensity::ALL.into_iter().enumerate().map(|(ix, d)| {
+                                let active = self.settings.density == d;
+                                Button::new(("dens-btn", ix))
+                                    .xsmall()
+                                    .when(active, |b| b.primary())
+                                    .when(!active, |b| b.ghost())
+                                    .label(d.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.set_density(d, cx);
+                                    }))
+                            })),
+                    ),
+            )
+            .child(
+                v_flex()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(p.bg_panel)
+                    .border_1()
+                    .border_color(p.border)
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.text_primary)
+                            .child("Index & Cache"),
+                    )
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("cfg-reindex")
+                                    .small()
+                                    .primary()
+                                    .label("Rebuild Index Now")
+                                    .on_click(cx.listener(|this, _, _, _| {
+                                        this.engine.start_indexing(Vec::new());
+                                    })),
+                            )
+                            .child(
+                                Button::new("cfg-clear-hist")
+                                    .small()
+                                    .ghost()
+                                    .label("Clear Search History")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.recent_queries.clear();
+                                        this.settings.save();
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
+            )
+    }
+
     fn render_footer(&self) -> impl IntoElement {
         let p = self.palette;
         let (active_count, mem_bytes, volumes) = self.engine.stats();
@@ -816,12 +1334,15 @@ impl AzurchApp {
                     .child(div().child(self.status_note.clone()))
                     .when(!vol_summary.is_empty(), |el| el.child(div().child(vol_summary))),
             )
-            .child(div().child("↑↓ Navigate · Enter Open · Ctrl+Enter Folder · Alt+Space Summon"))
+            .child(div().child("↑↓ Navigate · Enter Open · Ctrl+P Preview · Ctrl+K Search · Alt+Space Summon"))
     }
 }
 
 impl Render for AzurchApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.preview_anim.tick() {
+            window.request_animation_frame();
+        }
         let p = self.palette;
         v_flex()
             .size_full()
@@ -829,17 +1350,68 @@ impl Render for AzurchApp {
             .text_color(p.text_primary)
             .on_key_down(cx.listener(Self::on_key_down))
             .child(self.render_header(cx))
-            .child(self.render_search_bar(cx))
             .child(
                 h_flex()
                     .flex_1()
                     .w_full()
                     .overflow_hidden()
-                    .child(self.render_results_table(cx))
-                    .when(self.show_preview, |el| el.child(self.render_preview_pane(cx))),
+                    .child(self.render_sidebar(cx))
+                    .child(if self.page == Page::Settings {
+                        self.render_settings_page(cx).into_any_element()
+                    } else {
+                        v_flex()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(self.render_search_bar(cx))
+                            .child(
+                                h_flex()
+                                    .flex_1()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(self.render_results_table(cx))
+                                    .when(self.preview_anim.value > 1.0, |el| {
+                                        el.child(self.render_preview_pane(cx))
+                                    }),
+                            )
+                            .into_any_element()
+                    }),
             )
             .child(self.render_footer())
     }
+}
+
+fn render_highlighted_name(
+    name: &str,
+    ranges: &[(usize, usize)],
+    p: AzurchPalette,
+) -> impl IntoElement {
+    let base = div()
+        .w(px(250.0))
+        .pr_2()
+        .truncate()
+        .font_weight(FontWeight::MEDIUM);
+
+    if let Some(&(start, end)) = ranges.first() {
+        if start < end && end <= name.len() && name.is_char_boundary(start) && name.is_char_boundary(end) {
+            let before = name[..start].to_string();
+            let matched = name[start..end].to_string();
+            let after = name[end..].to_string();
+            return base.child(
+                h_flex()
+                    .child(div().text_color(p.text_primary).child(before))
+                    .child(
+                        div()
+                            .text_color(p.azure)
+                            .font_weight(FontWeight::BOLD)
+                            .child(matched),
+                    )
+                    .child(div().text_color(p.text_primary).child(after)),
+            );
+        }
+    }
+
+    base.text_color(p.text_primary).child(name.to_string())
 }
 
 fn meta_row(label: &str, value: &str, p: AzurchPalette) -> impl IntoElement {
@@ -860,7 +1432,7 @@ fn read_text_preview(path: &str) -> Option<String> {
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
     if buf.contains(&0) {
-        return None; // binary
+        return None;
     }
     let text = String::from_utf8_lossy(&buf);
     let lines: Vec<&str> = text.lines().take(60).collect();

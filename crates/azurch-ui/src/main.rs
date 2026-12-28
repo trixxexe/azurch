@@ -3,11 +3,14 @@
 extern crate gpui_kit as gpui;
 
 mod app;
+mod settings;
 mod theme;
 
 use app::AzurchApp;
 use azurch_core::AzurchEngine;
 use gpui_kit::*;
+use settings::AzurchSettings;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 fn main() {
@@ -18,8 +21,15 @@ fn main() {
         )
         .init();
 
+    let loaded_settings = AzurchSettings::load();
+    let custom_roots: Vec<PathBuf> = loaded_settings
+        .custom_roots
+        .iter()
+        .map(PathBuf::from)
+        .collect();
+
     let engine = Arc::new(AzurchEngine::new());
-    engine.start_indexing(Vec::new());
+    engine.start_indexing(custom_roots);
 
     // Start native Windows Alt+Space global hotkey listener (no-op on Linux/macOS)
     let _hotkey_rx = azurch_win32::start_global_hotkey_listener();
@@ -29,10 +39,11 @@ fn main() {
         .run(move |cx| {
             gpui_kit::init(cx);
             let engine_for_window = Arc::clone(&engine);
+            let settings_for_window = loaded_settings.clone();
             let window_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
-                    size(px(1220.0), px(760.0)),
+                    size(px(1280.0), px(800.0)),
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
@@ -44,7 +55,7 @@ fn main() {
             };
 
             gpui_kit::open_window(window_opts, cx, move |window, cx| {
-                cx.new(|cx| AzurchApp::new(engine_for_window, window, cx))
+                cx.new(|cx| AzurchApp::new(engine_for_window, settings_for_window, window, cx))
             })
             .detach_and_log_err(cx);
         });

@@ -16,6 +16,21 @@ pub enum FilterPreset {
     Archives,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortColumn {
+    Relevance,
+    Name,
+    Size,
+    Modified,
+    Extension,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SortDirection {
+    Asc,
+    Desc,
+}
+
 #[derive(Debug, Clone)]
 pub enum Term {
     Substring {
@@ -349,10 +364,21 @@ fn matches_preset(preset: FilterPreset, entry: &FileEntry, ext: &str) -> bool {
 
 /// Evaluates `query` against `index`, returning up to `limit` top-scored results.
 pub fn execute_query(index: &FileIndex, query: &ParsedQuery, limit: usize) -> SearchResponse {
+    execute_query_sorted(index, query, limit, SortColumn::Relevance, SortDirection::Desc)
+}
+
+/// Evaluates `query` against `index` with explicit column sorting.
+pub fn execute_query_sorted(
+    index: &FileIndex,
+    query: &ParsedQuery,
+    limit: usize,
+    sort_col: SortColumn,
+    sort_dir: SortDirection,
+) -> SearchResponse {
     let start = Instant::now();
     let entries = &index.entries;
 
-    if query.or_groups.is_empty() && query.preset == FilterPreset::All {
+    if query.or_groups.is_empty() && query.preset == FilterPreset::All && sort_col == SortColumn::Relevance {
         let mut hits = Vec::with_capacity(limit.min(entries.len()));
         for (idx, entry) in entries.iter().enumerate() {
             if entry.flags.is_deleted() {
@@ -453,11 +479,44 @@ pub fn execute_query(index: &FileIndex, query: &ParsedQuery, limit: usize) -> Se
     };
 
     let total_matched = all_hits.len();
+    let cmp_hits = |a: &SearchHit, b: &SearchHit| -> std::cmp::Ordering {
+        let ord = match sort_col {
+            SortColumn::Relevance => b.score.cmp(&a.score),
+            SortColumn::Name => {
+                let na = index.entry_name(&entries[a.id.0 as usize]);
+                let nb = index.entry_name(&entries[b.id.0 as usize]);
+                na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())
+            }
+            SortColumn::Size => {
+                let sa = entries[a.id.0 as usize].size;
+                let sb = entries[b.id.0 as usize].size;
+                sa.cmp(&sb)
+            }
+            SortColumn::Modified => {
+                let ma = entries[a.id.0 as usize].modified_secs;
+                let mb = entries[b.id.0 as usize].modified_secs;
+                ma.cmp(&mb)
+            }
+            SortColumn::Extension => {
+                let ea = index.entry_ext(&entries[a.id.0 as usize]);
+                let eb = index.entry_ext(&entries[b.id.0 as usize]);
+                ea.to_ascii_lowercase().cmp(&eb.to_ascii_lowercase())
+            }
+        };
+        if sort_col == SortColumn::Relevance {
+            ord
+        } else if sort_dir == SortDirection::Desc {
+            ord.reverse()
+        } else {
+            ord
+        }
+    };
+
     if all_hits.len() > limit {
-        all_hits.select_nth_unstable_by(limit, |a, b| b.score.cmp(&a.score));
+        all_hits.select_nth_unstable_by(limit, cmp_hits);
         all_hits.truncate(limit);
     }
-    all_hits.sort_unstable_by(|a, b| b.score.cmp(&a.score));
+    all_hits.sort_unstable_by(cmp_hits);
 
     SearchResponse {
         hits: all_hits,
