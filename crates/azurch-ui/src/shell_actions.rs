@@ -345,32 +345,36 @@ impl AzurchApp {
             let path = row.entry.full_path.clone();
             let name = row.entry.name.clone();
             let id = row.entry.id;
-            match azurch_win32::move_to_recycle_bin(&path) {
-                Ok(()) => {
-                    if !id.is_none() {
-                        self.engine.index.write().mark_deleted_by_id(id);
-                    } else {
-                        let frn = azurch_core::index::hash_path_frn(&path);
-                        let mut idx_guard = self.engine.index.write();
-                        for v_idx in 0..idx_guard.volumes.len() {
-                            if !idx_guard.volumes[v_idx].is_ntfs {
-                                idx_guard.mark_subtree_deleted(v_idx as u16, frn);
-                            }
+            let eng = std::sync::Arc::clone(&self.engine);
+            self.show_toast(format!("Moving {name} to Trash..."), false, cx);
+
+            cx.spawn(async move |this, cx| {
+                let path_for_op = path.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { azurch_win32::move_to_recycle_bin(&path_for_op) })
+                    .await;
+                let _ = this.update(cx, |app, cx| match res {
+                    Ok(()) => {
+                        if !id.is_none() {
+                            eng.index.write().mark_deleted_by_id(id);
+                        } else {
+                            eng.mark_path_deleted(std::path::Path::new(&path));
                         }
+                        let orig_len = app.settings.pinned_paths.len();
+                        app.settings.pinned_paths.retain(|p| p != &path);
+                        if app.settings.pinned_paths.len() != orig_len {
+                            app.settings.save();
+                        }
+                        app.show_toast(format!("Moved {name} to Trash"), false, cx);
+                        app.run_search(false, cx);
                     }
-                    let orig_len = self.settings.pinned_paths.len();
-                    self.settings.pinned_paths.retain(|p| p != &path);
-                    if self.settings.pinned_paths.len() != orig_len {
-                        self.settings.save();
+                    Err(err) => {
+                        app.show_toast(format!("Trash failed for {name}: {err}"), true, cx);
                     }
-                    self.status_note = format!("Moved {name} to Trash");
-                    self.run_search(false, cx);
-                }
-                Err(err) => {
-                    self.status_note = format!("Trash failed for {name}: {err}");
-                    cx.notify();
-                }
-            }
+                });
+            })
+            .detach();
         }
     }
 

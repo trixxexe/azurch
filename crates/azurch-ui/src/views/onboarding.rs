@@ -124,12 +124,27 @@ impl AzurchApp {
                                             true,
                                             p,
                                         )
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if azurch_win32::relaunch_as_admin().is_ok() {
-                                                cx.quit();
-                                            } else {
-                                                this.show_toast("Elevation cancelled", true, cx);
-                                            }
+                                        .on_click(cx.listener(|_, _, _, cx| {
+                                            cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        azurch_win32::relaunch_as_admin()
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |app, cx| {
+                                                    if res.is_ok() {
+                                                        cx.quit();
+                                                    } else {
+                                                        app.show_toast(
+                                                            "Elevation cancelled",
+                                                            true,
+                                                            cx,
+                                                        );
+                                                    }
+                                                });
+                                            })
+                                            .detach();
                                         })),
                                     ),
                                 )

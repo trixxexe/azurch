@@ -70,96 +70,123 @@ mod imp {
         Ok(())
     }
 
-    pub fn open_file(path: &str) -> Result<()> {
-        let wide_path = to_wide(path);
-        let wide_open = to_wide("open");
-        let ret = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(wide_open.as_ptr()),
-                PCWSTR(wide_path.as_ptr()),
-                PCWSTR::null(),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        check_shell_execute(ret, path)
-    }
-
-    pub fn open_containing_folder(path: &str) -> Result<()> {
-        let explorer = to_wide("explorer.exe");
-        let args = to_wide(&format!("/select,\"{path}\""));
-        let open = to_wide("open");
-        let ret = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(open.as_ptr()),
-                PCWSTR(explorer.as_ptr()),
-                PCWSTR(args.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        check_shell_execute(ret, path)
-    }
-
-    pub fn open_in_terminal(path: &str) -> Result<()> {
-        let p = Path::new(path);
-        let dir = if p.is_dir() {
-            p
-        } else {
-            p.parent().unwrap_or(p)
-        };
-        let dir_str = dir.to_string_lossy();
-        let wt = to_wide("wt.exe");
-        let args = to_wide(&format!("-d \"{dir_str}\""));
-        let open = to_wide("open");
-        let ret = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(open.as_ptr()),
-                PCWSTR(wt.as_ptr()),
-                PCWSTR(args.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        check_shell_execute(ret, &dir_str)
-    }
-
-    pub fn show_file_properties(path: &str) -> Result<()> {
-        let wide_path = to_wide(path);
-        let verb = to_wide("properties");
-        let mut info = SHELLEXECUTEINFOW {
-            cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-            fMask: SEE_MASK_INVOKEIDLIST,
-            hwnd: HWND::default(),
-            lpVerb: PCWSTR(verb.as_ptr()),
-            lpFile: PCWSTR(wide_path.as_ptr()),
-            nShow: SW_SHOWNORMAL.0,
-            ..Default::default()
-        };
-        unsafe {
-            ShellExecuteExW(&mut info)?;
-        }
+    /// Runs a shell action on a detached worker thread so Win32 modal/COM message pumps
+    /// inside `ShellExecuteW` / `ShellExecuteExW` never re-enter GPUI's UI thread and
+    /// panic on `RefCell already borrowed`.
+    fn spawn_shell_op(name: &'static str, f: impl FnOnce() -> Result<()> + Send + 'static) -> Result<()> {
+        std::thread::Builder::new()
+            .name(name.to_string())
+            .spawn(move || {
+                let _ = f();
+            })?;
         Ok(())
     }
 
+    pub fn open_file(path: &str) -> Result<()> {
+        let path = path.to_string();
+        spawn_shell_op("azurch-open", move || {
+            let wide_path = to_wide(&path);
+            let wide_open = to_wide("open");
+            let ret = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(wide_open.as_ptr()),
+                    PCWSTR(wide_path.as_ptr()),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            check_shell_execute(ret, &path)
+        })
+    }
+
+    pub fn open_containing_folder(path: &str) -> Result<()> {
+        let path = path.to_string();
+        spawn_shell_op("azurch-reveal", move || {
+            let explorer = to_wide("explorer.exe");
+            let args = to_wide(&format!("/select,\"{path}\""));
+            let open = to_wide("open");
+            let ret = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(open.as_ptr()),
+                    PCWSTR(explorer.as_ptr()),
+                    PCWSTR(args.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            check_shell_execute(ret, &path)
+        })
+    }
+
+    pub fn open_in_terminal(path: &str) -> Result<()> {
+        let path = path.to_string();
+        spawn_shell_op("azurch-term", move || {
+            let p = Path::new(&path);
+            let dir = if p.is_dir() {
+                p
+            } else {
+                p.parent().unwrap_or(p)
+            };
+            let dir_str = dir.to_string_lossy();
+            let wt = to_wide("wt.exe");
+            let args = to_wide(&format!("-d \"{dir_str}\""));
+            let open = to_wide("open");
+            let ret = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(open.as_ptr()),
+                    PCWSTR(wt.as_ptr()),
+                    PCWSTR(args.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            check_shell_execute(ret, &dir_str)
+        })
+    }
+
+    pub fn show_file_properties(path: &str) -> Result<()> {
+        let path = path.to_string();
+        spawn_shell_op("azurch-props", move || {
+            let wide_path = to_wide(&path);
+            let verb = to_wide("properties");
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_INVOKEIDLIST,
+                hwnd: HWND::default(),
+                lpVerb: PCWSTR(verb.as_ptr()),
+                lpFile: PCWSTR(wide_path.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            unsafe {
+                ShellExecuteExW(&mut info)?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn open_with_dialog(path: &str) -> Result<()> {
-        let rundll = to_wide("rundll32.exe");
-        let args = to_wide(&format!("shell32.dll,OpenAs_RunDLL {path}"));
-        let open = to_wide("open");
-        let ret = unsafe {
-            ShellExecuteW(
-                None,
-                PCWSTR(open.as_ptr()),
-                PCWSTR(rundll.as_ptr()),
-                PCWSTR(args.as_ptr()),
-                PCWSTR::null(),
-                SW_SHOWNORMAL,
-            )
-        };
-        check_shell_execute(ret, path)
+        let path = path.to_string();
+        spawn_shell_op("azurch-openwith", move || {
+            let rundll = to_wide("rundll32.exe");
+            let args = to_wide(&format!("shell32.dll,OpenAs_RunDLL {path}"));
+            let open = to_wide("open");
+            let ret = unsafe {
+                ShellExecuteW(
+                    None,
+                    PCWSTR(open.as_ptr()),
+                    PCWSTR(rundll.as_ptr()),
+                    PCWSTR(args.as_ptr()),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            check_shell_execute(ret, &path)
+        })
     }
 
     pub fn copy_image_to_clipboard(path: &str) -> Result<()> {
