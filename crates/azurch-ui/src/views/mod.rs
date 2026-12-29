@@ -2,6 +2,7 @@ mod context_menu;
 mod files;
 mod header;
 mod media_grid;
+mod onboarding;
 mod preview;
 mod quick_look;
 mod results;

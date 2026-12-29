@@ -353,6 +353,47 @@ mod imp {
         open_file(url)
     }
 
+    /// Downloads `Azurch-Setup-x64.exe` and its `.sha256` checksum from the given GitHub
+    /// release tag into `%TEMP%`, verifies the SHA-256 hash, and returns the installer path.
+    pub fn download_and_verify_update(repo: &str, tag: &str) -> Result<std::path::PathBuf> {
+        let base = format!("https://github.com/{repo}/releases/download/{tag}");
+        let temp_dir = std::env::temp_dir().join("azurch-update");
+        std::fs::create_dir_all(&temp_dir)?;
+        let exe_path = temp_dir.join("Azurch-Setup-x64.exe");
+        let sha_path = temp_dir.join("Azurch-Setup-x64.exe.sha256");
+
+        let exe_url = format!("{base}/Azurch-Setup-x64.exe");
+        let sha_url = format!("{base}/Azurch-Setup-x64.exe.sha256");
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'; \
+             Invoke-WebRequest -Uri '{exe_url}' -OutFile '{}' -UseBasicParsing; \
+             Invoke-WebRequest -Uri '{sha_url}' -OutFile '{}' -UseBasicParsing; \
+             $expected = ((Get-Content '{}' -Raw).Trim() -split '\\s+')[0].ToLower(); \
+             $actual = (Get-FileHash '{}' -Algorithm SHA256).Hash.ToLower(); \
+             if ($expected -ne $actual) {{ throw \"SHA-256 mismatch: expected $expected, got $actual\" }}",
+            exe_path.to_string_lossy().replace('\'', "''"),
+            sha_path.to_string_lossy().replace('\'', "''"),
+            sha_path.to_string_lossy().replace('\'', "''"),
+            exe_path.to_string_lossy().replace('\'', "''"),
+        );
+
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .output()?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            anyhow::bail!("Update verification failed: {stderr}");
+        }
+        Ok(exe_path)
+    }
+
+    pub fn launch_silent_installer(installer_path: &std::path::Path) -> Result<()> {
+        std::process::Command::new(installer_path)
+            .arg("/SILENT")
+            .spawn()?;
+        Ok(())
+    }
+
     pub fn set_window_dark_mode(dark: bool) {
         set_window_backdrop(dark, 1);
     }
@@ -968,6 +1009,14 @@ mod imp {
 
     pub fn open_url(url: &str) -> Result<()> {
         open_file(url)
+    }
+
+    pub fn download_and_verify_update(_repo: &str, _tag: &str) -> Result<std::path::PathBuf> {
+        anyhow::bail!("Auto-update installer is only supported on Windows")
+    }
+
+    pub fn launch_silent_installer(_installer_path: &std::path::Path) -> Result<()> {
+        anyhow::bail!("Auto-update installer is only supported on Windows")
     }
 
     pub fn set_window_dark_mode(_dark: bool) {}

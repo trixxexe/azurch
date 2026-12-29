@@ -13,6 +13,10 @@ impl AzurchApp {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
 
+        if key == "escape" && self.onboarding_open {
+            self.dismiss_onboarding(cx);
+            return;
+        }
         if key == "escape" && self.context_menu.is_some() {
             self.context_menu = None;
             cx.notify();

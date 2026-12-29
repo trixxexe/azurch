@@ -148,6 +148,12 @@ pub enum UndoAction {
 }
 
 #[derive(Debug, Clone)]
+pub struct UpdateInfo {
+    pub tag: String,
+    pub html_url: String,
+}
+
+#[derive(Debug, Clone)]
 pub struct QuickAccessItem {
     pub label: &'static str,
     pub icon: &'static str,

@@ -1,7 +1,8 @@
 use crate::settings::AzurchSettings;
 use crate::state::{
     ContextMenuState, DateFilter, DriveStat, FileClipboard, FileOpModalKind, FmPane, Page,
-    QuickAccessItem, ResultRow, SearchTab, SizeFilter, ToastMessage, UndoAction, ViewMode,
+    QuickAccessItem, ResultRow, SearchTab, SizeFilter, ToastMessage, UndoAction, UpdateInfo,
+    ViewMode,
 };
 use crate::theme::{AzurchPalette, PanelAnimator, UI_FONT};
 use azurch_core::content_search::ContentMatch;
@@ -74,6 +75,11 @@ pub struct AzurchApp {
     pub(crate) update_status: Option<String>,
     pub(crate) update_url: Option<String>,
     pub(crate) update_checking: bool,
+    pub(crate) available_update: Option<UpdateInfo>,
+    pub(crate) update_banner_dismissed: bool,
+    pub(crate) updating_now: bool,
+    pub(crate) onboarding_open: bool,
+    pub(crate) onboarding_anim: PanelAnimator,
     pub(crate) results: Vec<ResultRow>,
     pub(crate) total_matched: usize,
     pub(crate) query_elapsed_us: u64,
@@ -237,6 +243,8 @@ impl AzurchApp {
         };
         let startup_enabled = azurch_win32::is_startup_enabled();
         let is_elevated = azurch_win32::is_elevated();
+        let onboarding_open = !settings.onboarding_done;
+        let onboarding_anim = PanelAnimator::new(if onboarding_open { 1.0 } else { 0.0 });
 
         let mut app = Self {
             engine,
@@ -292,6 +300,11 @@ impl AzurchApp {
             update_status: None,
             update_url: None,
             update_checking: false,
+            available_update: None,
+            update_banner_dismissed: false,
+            updating_now: false,
+            onboarding_open,
+            onboarding_anim,
             results: Vec::new(),
             total_matched: 0,
             query_elapsed_us: 0,
@@ -325,7 +338,84 @@ impl AzurchApp {
 
         app.run_search(true, cx);
         app.spawn_event_poller(window, cx);
+        app.spawn_startup_update_check(cx);
         app
+    }
+
+    fn spawn_startup_update_check(&self, cx: &mut Context<Self>) {
+        if !self.settings.auto_check_updates {
+            return;
+        }
+        let now = chrono::Utc::now().timestamp();
+        if now.saturating_sub(self.settings.last_update_check) < 86_400 {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(3))
+                .await;
+            let res = cx
+                .background_executor()
+                .spawn(async move { azurch_win32::check_latest_github_release("trixxexe/azurch") })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.settings.last_update_check = chrono::Utc::now().timestamp();
+                app.settings.save();
+                if let Ok(Some((tag, html_url))) = res {
+                    let cur = format!("v{}", env!("CARGO_PKG_VERSION"));
+                    if tag != cur {
+                        app.available_update = Some(UpdateInfo {
+                            tag: tag.clone(),
+                            html_url: html_url.clone(),
+                        });
+                        app.update_status = Some(format!("Update available: {tag}"));
+                        app.update_url = Some(html_url);
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn install_update_now(&mut self, cx: &mut Context<Self>) {
+        let Some(upd) = self.available_update.clone() else {
+            return;
+        };
+        if self.updating_now {
+            return;
+        }
+        self.updating_now = true;
+        self.show_toast(format!("Downloading Azurch {}...", upd.tag), false, cx);
+        cx.spawn(async move |this, cx| {
+            let tag = upd.tag.clone();
+            let fallback_url = upd.html_url.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let exe = azurch_win32::download_and_verify_update("trixxexe/azurch", &tag)?;
+                    azurch_win32::launch_silent_installer(&exe)?;
+                    Ok::<(), anyhow::Error>(())
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                app.updating_now = false;
+                match res {
+                    Ok(()) => {
+                        cx.quit();
+                    }
+                    Err(e) => {
+                        app.show_toast(
+                            format!("Auto-update failed ({e}); opening release page"),
+                            true,
+                            cx,
+                        );
+                        let _ = azurch_win32::open_url(&fallback_url);
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
 }
@@ -338,6 +428,7 @@ impl Render for AzurchApp {
             || self.suggest_anim.tick()
             || self.toast_anim.tick()
             || self.ctx_menu_anim.tick()
+            || self.onboarding_anim.tick()
         {
             window.request_animation_frame();
         }
@@ -373,6 +464,76 @@ impl Render for AzurchApp {
                 }),
             )
             .child(self.render_header(cx))
+            .when_some(
+                self.available_update
+                    .as_ref()
+                    .filter(|_| !self.update_banner_dismissed),
+                |el, upd| {
+                    let tag = upd.tag.clone();
+                    let url = upd.html_url.clone();
+                    el.child(
+                        h_flex()
+                            .w_full()
+                            .h(px(32.0))
+                            .px_4()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .bg(p.bg_elevated)
+                            .border_b_1()
+                            .border_color(p.accent)
+                            .text_xs()
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(p.text_primary)
+                                    .child(format!("Azurch {tag} is available")),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(
+                                        crate::widgets::toolbar_btn(
+                                            "upd-now",
+                                            "download",
+                                            if self.updating_now {
+                                                "Updating..."
+                                            } else {
+                                                "Update Now"
+                                            },
+                                            true,
+                                            true,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_update_now(cx);
+                                        })),
+                                    )
+                                    .child(
+                                        crate::widgets::toolbar_btn(
+                                            "upd-notes",
+                                            "external-link",
+                                            "Release Notes",
+                                            false,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(move |_, _, _, _| {
+                                            let _ = azurch_win32::open_url(&url);
+                                        })),
+                                    )
+                                    .child(
+                                        crate::widgets::icon_btn("upd-dismiss", "x", false, p)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.update_banner_dismissed = true;
+                                                cx.notify();
+                                            })),
+                                    ),
+                            ),
+                    )
+                },
+            )
             .child(self.render_tabs_bar(cx))
             .child(
                 h_flex()
@@ -409,6 +570,9 @@ impl Render for AzurchApp {
                     }),
             )
             .child(self.render_footer())
+            .when(self.onboarding_open || self.onboarding_anim.value > 0.02, |el| {
+                el.child(self.render_onboarding_modal(cx))
+            })
             .when(self.quick_look_open || self.quick_look_anim.value > 0.02, |el| {
                 el.child(self.render_quick_look_modal(cx))
             })

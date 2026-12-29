@@ -439,6 +439,39 @@ impl AzurchApp {
                                         })),
                                     )
                                     .child(
+                                        toolbar_btn(
+                                            "cfg-auto-update",
+                                            "download",
+                                            if self.settings.auto_check_updates {
+                                                "Auto-Update On"
+                                            } else {
+                                                "Auto-Update Off"
+                                            },
+                                            self.settings.auto_check_updates,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.auto_check_updates =
+                                                !this.settings.auto_check_updates;
+                                            this.settings.save();
+                                            cx.notify();
+                                        })),
+                                    )
+                                    .child(
+                                        toolbar_btn(
+                                            "cfg-quick-guide",
+                                            "circle-question-mark",
+                                            "Quick Guide",
+                                            false,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.open_onboarding(cx);
+                                        })),
+                                    )
+                                    .child(
                                         toolbar_btn("cfg-quit", "x", "Quit Azurch", false, false, p)
                                             .on_click(cx.listener(|_, _, _, cx| {
                                                 cx.quit();
