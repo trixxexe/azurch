@@ -1,7 +1,7 @@
 use crate::app::AzurchApp;
 use crate::icons::d2_icon;
 use crate::state::{icon_for_name_ext, FileOpModalKind};
-use crate::theme::{format_bytes, format_timestamp, MONO_FONT};
+use crate::theme::{category_icon_color, format_bytes, format_timestamp, MONO_FONT};
 use crate::widgets::{icon_btn, toolbar_btn};
 use azurch_core::query::{SortColumn, SortDirection};
 use gpui_kit::component::{h_flex, input::Input, v_flex};
@@ -36,8 +36,11 @@ impl AzurchApp {
                         h_flex()
                             .gap_1()
                             .items_center()
-                            .child(icon_btn("fm-back", "chevron-down", false, p).on_click(
+                            .child(icon_btn("fm-back", "arrow-left", false, p).on_click(
                                 cx.listener(|this, _, _, cx| this.fm_go_back(cx)),
+                            ))
+                            .child(icon_btn("fm-fwd", "arrow-right", false, p).on_click(
+                                cx.listener(|this, _, _, cx| this.fm_go_forward(cx)),
                             ))
                             .child(icon_btn("fm-up", "chevron-up", false, p).on_click(
                                 cx.listener(|this, _, _, cx| this.fm_go_up(cx)),
@@ -59,7 +62,7 @@ impl AzurchApp {
                                     })),
                             )
                             .child(
-                                toolbar_btn("fm-rename", "file-code", "Rename", false, false, p)
+                                toolbar_btn("fm-rename", "pencil", "Rename", false, false, p)
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.fm_open_rename_selected(window, cx);
                                     })),
@@ -69,13 +72,14 @@ impl AzurchApp {
                                 cx.listener(|this, _, _, cx| this.fm_copy_selected(cx)),
                             ))
                             .child(
-                                toolbar_btn("fm-cut", "external-link", "Cut", false, false, p)
-                                    .on_click(cx.listener(|this, _, _, cx| {
+                                icon_btn("fm-cut", "scissors", false, p).on_click(cx.listener(
+                                    |this, _, _, cx| {
                                         this.fm_cut_selected(cx);
-                                    })),
+                                    },
+                                )),
                             )
                             .child(
-                                toolbar_btn("fm-paste", "save", "Paste", has_clip, has_clip, p)
+                                toolbar_btn("fm-paste", "clipboard", "Paste", has_clip, has_clip, p)
                                     .on_click(cx.listener(|this, _, _, cx| this.fm_paste(cx))),
                             )
                             .child(icon_btn("fm-trash", "trash", false, p).on_click(
@@ -102,7 +106,7 @@ impl AzurchApp {
                             .child(
                                 toolbar_btn(
                                     "fm-split",
-                                    "layout-grid",
+                                    "columns",
                                     "Split",
                                     self.fm_dual_pane,
                                     false,
@@ -371,6 +375,10 @@ impl AzurchApp {
                 this.fm_active_pane = pane_idx;
                 cx.notify();
             }))
+            .on_drop(cx.listener(move |this, path: &String, _, cx| {
+                let dst = this.fm_panes[pane_idx].current_dir.clone();
+                this.fm_move_to_dir(path.clone(), dst, cx);
+            }))
             .child(
                 h_flex()
                     .w_full()
@@ -464,6 +472,13 @@ impl AzurchApp {
                                             this.fm_open_entry(pane_idx, ix, cx);
                                         }
                                     }))
+                                    .on_drag(e.full_path.clone(), |path, _, _, cx| {
+                                        let label = std::path::Path::new(path)
+                                            .file_name()
+                                            .map(|n| n.to_string_lossy().into_owned())
+                                            .unwrap_or_else(|| path.clone());
+                                        cx.new(|_| DragLabelView(label))
+                                    })
                                     .on_mouse_down(
                                         MouseButton::Right,
                                         cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
@@ -484,6 +499,7 @@ impl AzurchApp {
                                                         is_dir: entry.is_dir,
                                                         from_fm: true,
                                                     });
+                                                this.ctx_menu_anim.animate_to(1.0);
                                                 cx.notify();
                                             }
                                         }),
@@ -492,13 +508,7 @@ impl AzurchApp {
                                         div().w(px(24.0)).flex().items_center().child(d2_icon(
                                             icon_name,
                                             14.0,
-                                            if e.is_dir {
-                                                p.accent
-                                            } else if selected {
-                                                p.text_primary
-                                            } else {
-                                                p.text_secondary
-                                            },
+                                            category_icon_color(icon_name, selected, p),
                                         )),
                                     )
                                     .child(
@@ -641,5 +651,18 @@ impl AzurchApp {
                             ),
                     ),
             )
+    }
+}
+
+struct DragLabelView(String);
+
+impl Render for DragLabelView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .text_xs()
+            .child(self.0.clone())
     }
 }

@@ -1,7 +1,8 @@
 use crate::app::AzurchApp;
-use crate::state::{FileClipboard, FileOpModalKind, Page, ToastMessage};
+use crate::state::{FileClipboard, FileOpModalKind, Page, ToastMessage, UndoAction};
 use azurch_core::file_ops::{
-    copy_entry, create_directory, create_file, list_directory, move_entry, rename_entry,
+    copy_entry, create_directory, create_file, extract_zip, list_directory, move_entry,
+    rename_entry, zip_entry,
 };
 use azurch_core::query::{SortColumn, SortDirection};
 use gpui_kit::{Context, ScrollStrategy, Window};
@@ -308,6 +309,15 @@ impl AzurchApp {
             let _ = this.update(cx, |app, cx| match res {
                 Ok(dest) => {
                     if is_cut {
+                        if let Some(old_parent) = Path::new(&clip.path).parent() {
+                            app.fm_undo_stack.push(UndoAction::Move {
+                                old_parent: old_parent.to_string_lossy().into_owned(),
+                                new_path: dest.to_string_lossy().into_owned(),
+                            });
+                            if app.fm_undo_stack.len() > 20 {
+                                app.fm_undo_stack.remove(0);
+                            }
+                        }
                         app.fm_clipboard = None;
                     }
                     let name = dest
@@ -402,30 +412,190 @@ impl AzurchApp {
                         FileOpModalKind::NewFolder => {
                             let created = create_directory(Path::new(&parent_dir), &input_val)?;
                             eng.upsert_single_path(&created);
-                            Ok::<String, anyhow::Error>(format!("Created folder {input_val}"))
+                            Ok::<(String, Option<UndoAction>), anyhow::Error>((
+                                format!("Created folder {input_val}"),
+                                None,
+                            ))
                         }
                         FileOpModalKind::NewFile => {
                             let created = create_file(Path::new(&parent_dir), &input_val)?;
                             eng.upsert_single_path(&created);
-                            Ok(format!("Created file {input_val}"))
+                            Ok((format!("Created file {input_val}"), None))
                         }
                         FileOpModalKind::Rename { target_path, .. } => {
                             let old = PathBuf::from(target_path);
                             let renamed = rename_entry(&old, &input_val)?;
                             eng.mark_path_deleted(&old);
                             eng.upsert_single_path(&renamed);
-                            Ok(format!("Renamed to {input_val}"))
+                            Ok((
+                                format!("Renamed to {input_val}"),
+                                Some(UndoAction::Rename {
+                                    old_path: old.to_string_lossy().into_owned(),
+                                    new_path: renamed.to_string_lossy().into_owned(),
+                                }),
+                            ))
                         }
                     }
                 })
                 .await;
 
             let _ = this.update(cx, |app, cx| match res {
-                Ok(msg) => {
+                Ok((msg, undo)) => {
+                    if let Some(u) = undo {
+                        app.fm_undo_stack.push(u);
+                        if app.fm_undo_stack.len() > 20 {
+                            app.fm_undo_stack.remove(0);
+                        }
+                    }
                     app.show_toast(msg, false, cx);
                     app.fm_refresh_all(cx);
                 }
                 Err(e) => app.show_toast(format!("Operation failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn fm_undo(&mut self, cx: &mut Context<Self>) {
+        let Some(action) = self.fm_undo_stack.pop() else {
+            self.show_toast("Nothing to undo", true, cx);
+            return;
+        };
+        let eng = Arc::clone(&self.engine);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match action {
+                        UndoAction::Rename {
+                            old_path,
+                            new_path,
+                        } => {
+                            let old_name = Path::new(&old_path)
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_default();
+                            let src = PathBuf::from(&new_path);
+                            let restored = rename_entry(&src, &old_name)?;
+                            eng.mark_path_deleted(&src);
+                            eng.upsert_single_path(&restored);
+                            Ok::<String, anyhow::Error>(format!("Undid rename -> {old_name}"))
+                        }
+                        UndoAction::Move {
+                            old_parent,
+                            new_path,
+                        } => {
+                            let src = PathBuf::from(&new_path);
+                            let restored = move_entry(&src, Path::new(&old_parent))?;
+                            eng.mark_path_deleted(&src);
+                            eng.upsert_single_path(&restored);
+                            Ok("Undid move".to_string())
+                        }
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(msg) => {
+                    app.show_toast(msg, false, cx);
+                    app.fm_refresh_all(cx);
+                }
+                Err(e) => app.show_toast(format!("Undo failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn fm_zip_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let eng = Arc::clone(&self.engine);
+        self.show_toast("Compressing to ZIP...", false, cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = zip_entry(Path::new(&path))?;
+                    eng.upsert_single_path(&out);
+                    Ok::<PathBuf, anyhow::Error>(out)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(out) => {
+                    let n = out
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    app.show_toast(format!("Created {n}"), false, cx);
+                    app.fm_refresh_all(cx);
+                }
+                Err(e) => app.show_toast(format!("ZIP failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn fm_extract_path(&mut self, path: String, cx: &mut Context<Self>) {
+        let eng = Arc::clone(&self.engine);
+        self.show_toast("Extracting archive...", false, cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = extract_zip(Path::new(&path))?;
+                    eng.upsert_single_path(&out);
+                    Ok::<PathBuf, anyhow::Error>(out)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(out) => {
+                    let n = out
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    app.show_toast(format!("Extracted to {n}"), false, cx);
+                    app.fm_refresh_all(cx);
+                }
+                Err(e) => app.show_toast(format!("Extract failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn fm_move_to_dir(&mut self, src: String, dst_dir: String, cx: &mut Context<Self>) {
+        if src == dst_dir {
+            return;
+        }
+        let eng = Arc::clone(&self.engine);
+        let src_pb = PathBuf::from(&src);
+        let dst_pb = PathBuf::from(&dst_dir);
+        let old_parent = src_pb
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let moved = move_entry(&src_pb, &dst_pb)?;
+                    eng.mark_path_deleted(&src_pb);
+                    eng.upsert_single_path(&moved);
+                    Ok::<PathBuf, anyhow::Error>(moved)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(moved) => {
+                    if !old_parent.is_empty() {
+                        app.fm_undo_stack.push(UndoAction::Move {
+                            old_parent,
+                            new_path: moved.to_string_lossy().into_owned(),
+                        });
+                    }
+                    let n = moved
+                        .file_name()
+                        .map(|s| s.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    app.show_toast(format!("Moved {n}"), false, cx);
+                    app.fm_refresh_all(cx);
+                }
+                Err(e) => app.show_toast(format!("Move failed: {e}"), true, cx),
             });
         })
         .detach();

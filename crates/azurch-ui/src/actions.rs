@@ -19,6 +19,12 @@ impl AzurchApp {
         };
 
         if self.page == Page::Search {
+            if let Some(tok) = self.date_filter.query_token() {
+                q = format!("{tok} {q}");
+            }
+            if let Some(tok) = self.size_filter.query_token() {
+                q = format!("{tok} {q}");
+            }
             if let Some(ref scope) = self.folder_scope {
                 q = format!("path:\"{scope}\" {q}");
             } else if let Some(ref drv) = self.drive_filter {

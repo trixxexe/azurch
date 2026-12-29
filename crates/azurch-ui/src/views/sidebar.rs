@@ -113,89 +113,141 @@ impl AzurchApp {
                     },
                 )),
             )
-            .when(!compact && !self.drive_stats.is_empty(), |el| {
+            .when(!compact && (!self.quick_access.is_empty() || !self.drive_stats.is_empty()), |el| {
                 el.child(
                     v_flex()
                         .pt_2()
                         .gap_1()
                         .border_t_1()
                         .border_color(p.border_subtle)
-                        .child(
-                            div()
-                                .px_2()
-                                .text_xs()
-                                .text_color(p.text_muted)
-                                .child("Drives"),
-                        )
-                        .children(self.drive_stats.iter().enumerate().map(|(ix, d)| {
-                            let root = d.root.clone();
-                            let used_pct = if d.total_bytes > 0 {
-                                ((d.total_bytes.saturating_sub(d.free_bytes)) as f32
-                                    / d.total_bytes as f32)
-                                    .clamp(0.0, 1.0)
-                            } else {
-                                0.0
-                            };
-                            let is_filtered = self
-                                .drive_filter
-                                .as_deref()
-                                .is_some_and(|f| f.eq_ignore_ascii_case(&d.root));
-                            v_flex()
-                                .id(("sb-drive", ix))
-                                .px_2()
-                                .py_1()
-                                .gap_1()
-                                .rounded_sm()
-                                .cursor_pointer()
-                                .when(is_filtered, |el| el.bg(p.bg_elevated))
-                                .hover(|s| s.bg(p.bg_elevated))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if this.page == Page::Files {
-                                        this.fm_navigate(
-                                            this.fm_active_pane,
-                                            root.clone(),
-                                            true,
-                                            cx,
-                                        );
-                                    } else {
-                                        this.drive_filter = Some(root.clone());
-                                        this.page = Page::Search;
-                                        this.run_search(true, cx);
-                                    }
-                                }))
-                                .child(
-                                    h_flex()
-                                        .justify_between()
-                                        .items_center()
-                                        .text_xs()
-                                        .child(
-                                            div()
-                                                .font_family(MONO_FONT)
-                                                .text_color(p.text_primary)
-                                                .child(d.root.clone()),
-                                        )
-                                        .child(
-                                            div()
-                                                .font_family(MONO_FONT)
-                                                .text_color(p.text_muted)
-                                                .child(format_bytes(d.free_bytes)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .h(px(2.0))
-                                        .rounded_sm()
-                                        .bg(p.border_subtle)
-                                        .overflow_hidden()
-                                        .child(
-                                            div()
-                                                .w(relative(used_pct))
-                                                .h_full()
-                                                .bg(p.accent),
-                                        ),
-                                )
-                        })),
+                        .when(!self.quick_access.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("Quick Access"),
+                            )
+                            .children(self.quick_access.iter().enumerate().map(|(ix, qa)| {
+                                let target = qa.path.clone();
+                                let drop_target = qa.path.clone();
+                                h_flex()
+                                    .id(("sb-qa", ix))
+                                    .h(px(26.0))
+                                    .px_2()
+                                    .gap_2()
+                                    .items_center()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .text_xs()
+                                    .text_color(p.text_secondary)
+                                    .hover(|s| s.bg(p.bg_elevated).text_color(p.text_primary))
+                                    .on_drop(cx.listener(move |this, path: &String, _, cx| {
+                                        this.fm_move_to_dir(path.clone(), drop_target.clone(), cx);
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.page == Page::Files {
+                                            this.fm_navigate(
+                                                this.fm_active_pane,
+                                                target.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.folder_scope = Some(target.clone());
+                                            this.drive_filter = None;
+                                            this.page = Page::Search;
+                                            this.run_search(true, cx);
+                                        }
+                                    }))
+                                    .child(d2_icon(qa.icon, 13.0, p.text_muted))
+                                    .child(qa.label)
+                            }))
+                        })
+                        .when(!self.drive_stats.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .px_2()
+                                    .pt_2()
+                                    .text_xs()
+                                    .text_color(p.text_muted)
+                                    .child("Drives"),
+                            )
+                            .children(self.drive_stats.iter().enumerate().map(|(ix, d)| {
+                                let root = d.root.clone();
+                                let drop_root = d.root.clone();
+                                let used_pct = if d.total_bytes > 0 {
+                                    ((d.total_bytes.saturating_sub(d.free_bytes)) as f32
+                                        / d.total_bytes as f32)
+                                        .clamp(0.0, 1.0)
+                                } else {
+                                    0.0
+                                };
+                                let is_filtered = self
+                                    .drive_filter
+                                    .as_deref()
+                                    .is_some_and(|f| f.eq_ignore_ascii_case(&d.root));
+                                v_flex()
+                                    .id(("sb-drive", ix))
+                                    .px_2()
+                                    .py_1()
+                                    .gap_1()
+                                    .rounded_sm()
+                                    .cursor_pointer()
+                                    .when(is_filtered, |el| el.bg(p.bg_elevated))
+                                    .hover(|s| s.bg(p.bg_elevated))
+                                    .on_drop(cx.listener(move |this, path: &String, _, cx| {
+                                        this.fm_move_to_dir(path.clone(), drop_root.clone(), cx);
+                                    }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if this.page == Page::Files {
+                                            this.fm_navigate(
+                                                this.fm_active_pane,
+                                                root.clone(),
+                                                true,
+                                                cx,
+                                            );
+                                        } else {
+                                            this.drive_filter = Some(root.clone());
+                                            this.folder_scope = None;
+                                            this.page = Page::Search;
+                                            this.run_search(true, cx);
+                                        }
+                                    }))
+                                    .child(
+                                        h_flex()
+                                            .justify_between()
+                                            .items_center()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_color(p.text_primary)
+                                                    .child(d.root.clone()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .font_family(MONO_FONT)
+                                                    .text_color(p.text_muted)
+                                                    .child(format_bytes(d.free_bytes)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .w_full()
+                                            .h(px(2.0))
+                                            .rounded_sm()
+                                            .bg(p.border_subtle)
+                                            .overflow_hidden()
+                                            .child(
+                                                div()
+                                                    .w(relative(used_pct))
+                                                    .h_full()
+                                                    .bg(p.accent),
+                                            ),
+                                    )
+                            }))
+                        }),
                 )
             })
     }

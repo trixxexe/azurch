@@ -178,7 +178,7 @@ impl AzurchPalette {
     }
 }
 
-/// 167ms cubic ease-out animator for smooth preview pane transitions.
+/// 140ms cubic ease-out animator for smooth panel & overlay transitions.
 #[derive(Clone, Copy)]
 pub struct PanelAnimator {
     pub value: f32,
@@ -187,7 +187,29 @@ pub struct PanelAnimator {
     start: Option<Instant>,
 }
 
-const ANIM_DURATION: Duration = Duration::from_millis(167);
+const ANIM_DURATION: Duration = Duration::from_millis(140);
+
+/// Subtle category icon tinting derived from the locked palette tokens (no stray hex literals).
+pub fn category_icon_color(icon_name: &str, selected: bool, p: AzurchPalette) -> Hsla {
+    if icon_name == "folder" || icon_name == "folder-open" {
+        return p.accent;
+    }
+    if selected {
+        return p.text_primary;
+    }
+    let l = if p.is_dark { 0.68 } else { 0.42 };
+    match icon_name {
+        "file-code" => gpui_kit::hsla(0.55, 0.55, l, 0.90),
+        "file-spreadsheet" => gpui_kit::hsla(0.38, 0.48, l, 0.88),
+        "image" => gpui_kit::hsla(0.80, 0.46, l, 0.88),
+        "video" => gpui_kit::hsla(0.95, 0.52, l, 0.88),
+        "music" => gpui_kit::hsla(0.08, 0.58, l, 0.88),
+        "archive" => gpui_kit::hsla(0.11, 0.52, l, 0.88),
+        "box" => gpui_kit::hsla(0.62, 0.44, l, 0.88),
+        "file-text" => p.text_secondary,
+        _ => p.text_muted,
+    }
+}
 
 impl PanelAnimator {
     pub fn new(value: f32) -> Self {

@@ -74,8 +74,11 @@ impl AzurchApp {
                                                 .whitespace_nowrap()
                                                 .truncate()
                                                 .child(format!(
-                                                    "{}  {}",
+                                                    "{}{}  {}",
                                                     format_bytes(entry.size),
+                                                    self.preview_image_dims
+                                                        .map(|(w, h)| format!("  {w}×{h}"))
+                                                        .unwrap_or_default(),
                                                     display_path
                                                 )),
                                         ),

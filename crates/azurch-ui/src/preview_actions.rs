@@ -172,6 +172,7 @@ impl AzurchApp {
         self.preview_sha256 = None;
         self.preview_locks = None;
         self.preview_dir_size = None;
+        self.preview_image_dims = None;
         self.confirm_kill_pid = None;
         self.preview_gen = self.preview_gen.wrapping_add(1);
         self.dir_size_gen = self.dir_size_gen.wrapping_add(1);
@@ -187,6 +188,15 @@ impl AzurchApp {
                 self.preview_text = Some("Directory".into());
                 let dir_path = entry.full_path.clone();
                 cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(60))
+                        .await;
+                    let still_cur = this
+                        .update(cx, |app, _| app.dir_size_gen == dsize_gen)
+                        .unwrap_or(false);
+                    if !still_cur {
+                        return;
+                    }
                     let bytes = cx
                         .background_executor()
                         .spawn(async move {
@@ -203,10 +213,47 @@ impl AzurchApp {
                 .detach();
             } else if is_image_ext(&entry.extension) {
                 self.preview_text = None;
+                let img_path = entry.full_path.clone();
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(60))
+                        .await;
+                    let still_cur = this
+                        .update(cx, |app, _| app.preview_gen == request_gen)
+                        .unwrap_or(false);
+                    if !still_cur {
+                        return;
+                    }
+                    let dims = cx
+                        .background_executor()
+                        .spawn(async move {
+                            azurch_core::file_ops::read_image_dimensions(std::path::Path::new(
+                                &img_path,
+                            ))
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.preview_gen == request_gen {
+                            app.preview_image_dims = dims;
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             } else {
                 let target_path = entry.full_path.clone();
                 self.preview_text = Some("Loading preview...".into());
                 cx.spawn(async move |this, cx| {
+                    // 60ms debounce so holding Up/Down skips intermediate disk reads.
+                    cx.background_executor()
+                        .timer(std::time::Duration::from_millis(60))
+                        .await;
+                    let still_cur = this
+                        .update(cx, |app, _| app.preview_gen == request_gen)
+                        .unwrap_or(false);
+                    if !still_cur {
+                        return;
+                    }
                     let preview = cx
                         .background_executor()
                         .spawn(async move { read_text_preview(&target_path) })

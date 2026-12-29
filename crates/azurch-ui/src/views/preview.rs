@@ -148,6 +148,9 @@ impl AzurchApp {
                             p,
                         ))
                         .child(meta_row("Modified", &format_timestamp(entry.modified_secs), p))
+                        .when_some(self.preview_image_dims, |el, (w, h)| {
+                            el.child(meta_row("Dimensions", &format!("{w} × {h} px"), p))
+                        })
                         .child(meta_row("ID", &format!("0x{:X}", entry.frn), p))
                         .when_some(self.preview_sha256.as_ref(), |el, hash| {
                             let short = hash.get(..24).unwrap_or(hash.as_str());

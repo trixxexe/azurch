@@ -14,6 +14,13 @@ impl AzurchApp {
 
         let is_pinned = self.settings.is_pinned(&menu.path);
         let has_clip = self.fm_clipboard.is_some();
+        let ext = std::path::Path::new(&menu.path)
+            .extension()
+            .map(|e| e.to_string_lossy().to_ascii_lowercase())
+            .unwrap_or_default();
+        let is_img = !menu.is_dir && crate::state::is_image_ext(&ext);
+        let is_zip = !menu.is_dir && matches!(ext.as_str(), "zip" | "tar" | "gz" | "7z" | "rar");
+        let alpha = self.ctx_menu_anim.value.clamp(0.0, 1.0);
         let left_px = menu.x.max(8.0);
         let top_px = menu.y.max(8.0);
 
@@ -58,7 +65,8 @@ impl AzurchApp {
                     .absolute()
                     .left(px(left_px))
                     .top(px(top_px))
-                    .w(px(212.0))
+                    .opacity(alpha)
+                    .w(px(216.0))
                     .p_1()
                     .rounded_sm()
                     .bg(p.bg_surface)
@@ -111,6 +119,66 @@ impl AzurchApp {
                             }
                         }),
                     ))
+                    .when(!menu.is_dir, |el| {
+                        let path = menu.path.clone();
+                        el.child(item("ctx-openwith", "external-link", "Open With...").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                let _ = azurch_win32::open_with_dialog(&path);
+                                cx.notify();
+                            }),
+                        ))
+                    })
+                    .when(is_img, |el| {
+                        let path = menu.path.clone();
+                        let name = menu.name.clone();
+                        el.child(item("ctx-copyimg", "image", "Copy Image").on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                this.context_menu = None;
+                                let p_clone = path.clone();
+                                let n_clone = name.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let res = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            azurch_win32::copy_image_to_clipboard(&p_clone)
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |app, cx| match res {
+                                        Ok(()) => app.show_toast(
+                                            format!("Copied image {n_clone}"),
+                                            false,
+                                            cx,
+                                        ),
+                                        Err(e) => app.show_toast(
+                                            format!("Copy image failed: {e}"),
+                                            true,
+                                            cx,
+                                        ),
+                                    });
+                                })
+                                .detach();
+                            },
+                        )))
+                    })
+                    .when(is_zip, |el| {
+                        let path = menu.path.clone();
+                        el.child(item("ctx-extract", "archive", "Extract Here").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.fm_extract_path(path.clone(), cx);
+                            }),
+                        ))
+                    })
+                    .when(!is_zip, |el| {
+                        let path = menu.path.clone();
+                        el.child(item("ctx-zip", "archive", "Compress to ZIP").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.context_menu = None;
+                                this.fm_zip_path(path.clone(), cx);
+                            }),
+                        ))
+                    })
                     .child(item("ctx-term", "terminal", "Open in Terminal").on_click(
                         cx.listener({
                             let path = menu.path.clone();
@@ -131,7 +199,7 @@ impl AzurchApp {
                             this.show_toast(format!("Copied path for {name}"), false, cx);
                         }
                     })))
-                    .child(item("ctx-rename", "file-code", "Rename").on_click(cx.listener({
+                    .child(item("ctx-rename", "pencil", "Rename").on_click(cx.listener({
                         let path = menu.path.clone();
                         let name = menu.name.clone();
                         move |this, _, window, cx| {
@@ -158,7 +226,7 @@ impl AzurchApp {
                             this.show_toast(format!("Copied \"{name}\""), false, cx);
                         }
                     })))
-                    .child(item("ctx-cut", "external-link", "Cut").on_click(cx.listener({
+                    .child(item("ctx-cut", "scissors", "Cut").on_click(cx.listener({
                         let path = menu.path.clone();
                         let name = menu.name.clone();
                         move |this, _, _, cx| {
@@ -171,7 +239,7 @@ impl AzurchApp {
                         }
                     })))
                     .when(has_clip, |el| {
-                        el.child(item("ctx-paste", "save", "Paste Here").on_click(cx.listener(
+                        el.child(item("ctx-paste", "clipboard", "Paste Here").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 this.context_menu = None;
                                 this.fm_paste(cx);

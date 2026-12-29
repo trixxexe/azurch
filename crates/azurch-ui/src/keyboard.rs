@@ -49,6 +49,9 @@ impl AzurchApp {
                 cx.notify();
                 return;
             }
+            if ctrl && key.eq_ignore_ascii_case("z") {
+                return self.fm_undo(cx);
+            }
             if ctrl && key.eq_ignore_ascii_case("c") {
                 return self.fm_copy_selected(cx);
             }

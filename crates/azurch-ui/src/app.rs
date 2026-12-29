@@ -1,7 +1,7 @@
 use crate::settings::AzurchSettings;
 use crate::state::{
-    ContextMenuState, DriveStat, FileClipboard, FileOpModalKind, FmPane, Page, ResultRow,
-    SearchTab, ToastMessage, ViewMode,
+    ContextMenuState, DateFilter, DriveStat, FileClipboard, FileOpModalKind, FmPane, Page,
+    QuickAccessItem, ResultRow, SearchTab, SizeFilter, ToastMessage, UndoAction, ViewMode,
 };
 use crate::theme::{AzurchPalette, PanelAnimator, UI_FONT};
 use azurch_core::content_search::ContentMatch;
@@ -35,15 +35,20 @@ pub struct AzurchApp {
     pub(crate) fm_editing_path: bool,
     pub(crate) raw_query: String,
     pub(crate) preset: FilterPreset,
+    pub(crate) date_filter: DateFilter,
+    pub(crate) size_filter: SizeFilter,
     pub(crate) folder_scope: Option<String>,
     pub(crate) drive_filter: Option<String>,
     pub(crate) fm_panes: [FmPane; 2],
     pub(crate) fm_active_pane: usize,
     pub(crate) fm_dual_pane: bool,
     pub(crate) fm_clipboard: Option<FileClipboard>,
+    pub(crate) fm_undo_stack: Vec<UndoAction>,
     pub(crate) fm_modal: Option<FileOpModalKind>,
     pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) ctx_menu_anim: PanelAnimator,
     pub(crate) confirm_kill_pid: Option<(u32, String)>,
+    pub(crate) quick_access: Vec<QuickAccessItem>,
     pub(crate) drive_stats: Vec<DriveStat>,
     pub(crate) toast: Option<ToastMessage>,
     pub(crate) toast_anim: PanelAnimator,
@@ -53,6 +58,7 @@ pub struct AzurchApp {
     pub(crate) selected_set: BTreeSet<usize>,
     pub(crate) selection_anchor: Option<usize>,
     pub(crate) preview_dir_size: Option<u64>,
+    pub(crate) preview_image_dims: Option<(u32, u32)>,
     pub(crate) dir_size_gen: u64,
     pub(crate) sort_col: SortColumn,
     pub(crate) sort_dir: SortDirection,
@@ -166,6 +172,24 @@ impl AzurchApp {
         );
 
         let roots = azurch_core::file_ops::list_available_roots();
+        let mut quick_access = Vec::new();
+        for (label, icon, dir_opt) in [
+            ("Desktop", "monitor", dirs::desktop_dir()),
+            ("Downloads", "download", dirs::download_dir()),
+            ("Documents", "file-text", dirs::document_dir()),
+            ("Pictures", "image", dirs::picture_dir()),
+            ("Videos", "video", dirs::video_dir()),
+        ] {
+            if let Some(p) = dir_opt
+                && p.exists()
+            {
+                quick_access.push(QuickAccessItem {
+                    label,
+                    icon,
+                    path: p.to_string_lossy().into_owned(),
+                });
+            }
+        }
         let drive_stats: Vec<DriveStat> = roots
             .iter()
             .map(|r| {
@@ -215,15 +239,20 @@ impl AzurchApp {
             fm_editing_path: false,
             raw_query: String::new(),
             preset: FilterPreset::All,
+            date_filter: DateFilter::Any,
+            size_filter: SizeFilter::Any,
             folder_scope: None,
             drive_filter: None,
             fm_panes: [FmPane::new(default_dir0), FmPane::new(default_dir1)],
             fm_active_pane: 0,
             fm_dual_pane: false,
             fm_clipboard: None,
+            fm_undo_stack: Vec::new(),
             fm_modal: None,
             context_menu: None,
+            ctx_menu_anim: PanelAnimator::new(0.0),
             confirm_kill_pid: None,
+            quick_access,
             drive_stats,
             toast: None,
             toast_anim: PanelAnimator::new(0.0),
@@ -233,6 +262,7 @@ impl AzurchApp {
             selected_set: BTreeSet::new(),
             selection_anchor: None,
             preview_dir_size: None,
+            preview_image_dims: None,
             dir_size_gen: 0,
             sort_col: SortColumn::Relevance,
             sort_dir: SortDirection::Desc,
@@ -284,6 +314,7 @@ impl Render for AzurchApp {
             || self.quick_look_anim.tick()
             || self.suggest_anim.tick()
             || self.toast_anim.tick()
+            || self.ctx_menu_anim.tick()
         {
             window.request_animation_frame();
         }

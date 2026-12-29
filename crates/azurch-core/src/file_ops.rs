@@ -307,6 +307,119 @@ pub fn dir_size(path: &Path) -> u64 {
     total
 }
 
+/// Compresses a file or directory into a `.zip` archive using the system `tar` binary
+/// (built into Windows 10/11 and POSIX systems — zero extra dependencies).
+pub fn zip_entry(src: &Path) -> Result<PathBuf> {
+    let parent = src
+        .parent()
+        .context("Cannot zip a root path with no parent")?;
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .context("Invalid source name")?;
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| name.clone());
+    let out_zip = unique_destination(parent, &format!("{stem}.zip"));
+
+    let status = std::process::Command::new("tar")
+        .args(["-a", "-c", "-f"])
+        .arg(&out_zip)
+        .arg("-C")
+        .arg(parent)
+        .arg(&name)
+        .status()
+        .context("Failed to run tar to create zip")?;
+    if !status.success() {
+        bail!("Archive creation failed (exit {status})");
+    }
+    Ok(out_zip)
+}
+
+/// Extracts a `.zip` (or other `tar`-supported archive) into a sibling folder.
+pub fn extract_zip(archive: &Path) -> Result<PathBuf> {
+    let parent = archive
+        .parent()
+        .context("Cannot extract an archive with no parent")?;
+    let stem = archive
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "extracted".to_string());
+    let out_dir = unique_destination(parent, &stem);
+    fs::create_dir_all(&out_dir)?;
+
+    let status = std::process::Command::new("tar")
+        .args(["-x", "-f"])
+        .arg(archive)
+        .arg("-C")
+        .arg(&out_dir)
+        .status()
+        .context("Failed to run tar to extract archive")?;
+    if !status.success() {
+        bail!("Extraction failed (exit {status})");
+    }
+    Ok(out_dir)
+}
+
+/// Fast, zero-dependency image header parser returning `(width, height)` for PNG, GIF, BMP, and JPEG.
+pub fn read_image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 64];
+    let n = f.read(&mut buf).ok()?;
+    let b = &buf[..n];
+
+    // PNG: 89 50 4E 47 0D 0A 1A 0A ... IHDR at offset 16
+    if b.len() >= 24 && b[0..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
+        let w = u32::from_be_bytes([b[16], b[17], b[18], b[19]]);
+        let h = u32::from_be_bytes([b[20], b[21], b[22], b[23]]);
+        return Some((w, h));
+    }
+    // GIF: GIF87a / GIF89a
+    if b.len() >= 10 && (b[0..6] == *b"GIF87a" || b[0..6] == *b"GIF89a") {
+        let w = u16::from_le_bytes([b[6], b[7]]) as u32;
+        let h = u16::from_le_bytes([b[8], b[9]]) as u32;
+        return Some((w, h));
+    }
+    // BMP: 'B' 'M'
+    if b.len() >= 26 && b[0] == b'B' && b[1] == b'M' {
+        let w = i32::from_le_bytes([b[18], b[19], b[20], b[21]]).unsigned_abs();
+        let h = i32::from_le_bytes([b[22], b[23], b[24], b[25]]).unsigned_abs();
+        return Some((w, h));
+    }
+    // JPEG: scan SOF0..SOF3 markers
+    if b.len() >= 4 && b[0] == 0xFF && b[1] == 0xD8 {
+        let mut full = Vec::with_capacity(64 * 1024);
+        f = fs::File::open(path).ok()?;
+        let _ = f.take(128 * 1024).read_to_end(&mut full);
+        let mut i = 2usize;
+        while i + 9 < full.len() {
+            if full[i] != 0xFF {
+                i += 1;
+                continue;
+            }
+            let marker = full[i + 1];
+            if marker == 0xC0 || marker == 0xC1 || marker == 0xC2 || marker == 0xC3 {
+                let h = u16::from_be_bytes([full[i + 5], full[i + 6]]) as u32;
+                let w = u16::from_be_bytes([full[i + 7], full[i + 8]]) as u32;
+                return Some((w, h));
+            }
+            if marker == 0xD8 || marker == 0xD9 || marker == 0x01 || (0xD0..=0xD7).contains(&marker)
+            {
+                i += 2;
+                continue;
+            }
+            let seg_len = u16::from_be_bytes([full[i + 2], full[i + 3]]) as usize;
+            if seg_len < 2 {
+                break;
+            }
+            i += 2 + seg_len;
+        }
+    }
+    None
+}
+
 /// Discovers all mounted drive roots / fixed volumes available on this machine.
 pub fn list_available_roots() -> Vec<String> {
     #[cfg(windows)]

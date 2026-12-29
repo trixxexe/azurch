@@ -215,6 +215,98 @@ impl AzurchApp {
                 el.child(
                     h_flex()
                         .w_full()
+                        .h(px(28.0))
+                        .px_4()
+                        .gap_4()
+                        .items_center()
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .bg(p.bg_base)
+                        .text_xs()
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(div().text_color(p.text_muted).mr_1().child("Modified:"))
+                                .children(
+                                    crate::state::DateFilter::ALL
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, df)| {
+                                            let active = self.date_filter == df;
+                                            div()
+                                                .id(("df-pill", ix))
+                                                .px_2()
+                                                .h(px(20.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .border_1()
+                                                .border_color(if active {
+                                                    p.accent
+                                                } else {
+                                                    p.border_subtle
+                                                })
+                                                .text_color(if active {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_secondary
+                                                })
+                                                .hover(|s| s.bg(p.bg_elevated))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.date_filter = df;
+                                                    this.run_search(true, cx);
+                                                }))
+                                                .child(df.label())
+                                        }),
+                                ),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_1()
+                                .items_center()
+                                .child(div().text_color(p.text_muted).mr_1().child("Size:"))
+                                .children(
+                                    crate::state::SizeFilter::ALL
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(ix, sf)| {
+                                            let active = self.size_filter == sf;
+                                            div()
+                                                .id(("sf-pill", ix))
+                                                .px_2()
+                                                .h(px(20.0))
+                                                .flex()
+                                                .items_center()
+                                                .rounded_sm()
+                                                .cursor_pointer()
+                                                .border_1()
+                                                .border_color(if active {
+                                                    p.accent
+                                                } else {
+                                                    p.border_subtle
+                                                })
+                                                .text_color(if active {
+                                                    p.text_primary
+                                                } else {
+                                                    p.text_secondary
+                                                })
+                                                .hover(|s| s.bg(p.bg_elevated))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.size_filter = sf;
+                                                    this.run_search(true, cx);
+                                                }))
+                                                .child(sf.label())
+                                        }),
+                                ),
+                        ),
+                )
+            })
+            .when(self.page == Page::Search, |el| {
+                el.child(
+                    h_flex()
+                        .w_full()
                         .h(px(32.0))
                         .px_4()
                         .items_center()

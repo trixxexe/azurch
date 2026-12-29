@@ -1,7 +1,9 @@
 use crate::app::AzurchApp;
 use crate::icons::d2_icon;
 use crate::state::icon_for_entry;
-use crate::theme::{format_bytes, format_timestamp, middle_truncate_path, MONO_FONT};
+use crate::theme::{
+    category_icon_color, format_bytes, format_timestamp, middle_truncate_path, MONO_FONT,
+};
 use crate::widgets::highlighted_name;
 use azurch_core::query::{SortColumn, SortDirection};
 use gpui_kit::component::{h_flex, v_flex};
@@ -167,6 +169,7 @@ impl AzurchApp {
                                                         is_dir: row.entry.is_dir,
                                                         from_fm: false,
                                                     });
+                                                this.ctx_menu_anim.animate_to(1.0);
                                                 cx.notify();
                                             }
                                         }),
@@ -179,11 +182,7 @@ impl AzurchApp {
                                             .child(d2_icon(
                                                 icon_name,
                                                 14.0,
-                                                if selected {
-                                                    p.text_primary
-                                                } else {
-                                                    p.text_secondary
-                                                },
+                                                category_icon_color(icon_name, selected, p),
                                             )),
                                     )
                                     .child(highlighted_name(&entry.name, &row.match_ranges, p))

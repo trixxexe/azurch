@@ -36,6 +36,85 @@ pub struct ToastMessage {
     pub expires_at: std::time::Instant,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DateFilter {
+    Any,
+    Today,
+    ThisWeek,
+    ThisMonth,
+}
+
+impl DateFilter {
+    pub const ALL: [Self; 4] = [Self::Any, Self::Today, Self::ThisWeek, Self::ThisMonth];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Today => "Today",
+            Self::ThisWeek => "7d",
+            Self::ThisMonth => "30d",
+        }
+    }
+
+    pub fn query_token(self) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::Today => Some("dm:today"),
+            Self::ThisWeek => Some("dm:7d"),
+            Self::ThisMonth => Some("dm:30d"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SizeFilter {
+    Any,
+    Gt1Mb,
+    Gt100Mb,
+    Gt1Gb,
+}
+
+impl SizeFilter {
+    pub const ALL: [Self; 4] = [Self::Any, Self::Gt1Mb, Self::Gt100Mb, Self::Gt1Gb];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Any => "Any",
+            Self::Gt1Mb => ">1MB",
+            Self::Gt100Mb => ">100MB",
+            Self::Gt1Gb => ">1GB",
+        }
+    }
+
+    pub fn query_token(self) -> Option<&'static str> {
+        match self {
+            Self::Any => None,
+            Self::Gt1Mb => Some("size:>1mb"),
+            Self::Gt100Mb => Some("size:>100mb"),
+            Self::Gt1Gb => Some("size:>1gb"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum UndoAction {
+    Rename {
+        old_path: String,
+        new_path: String,
+    },
+    Move {
+        old_parent: String,
+        new_path: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct QuickAccessItem {
+    pub label: &'static str,
+    pub icon: &'static str,
+    pub path: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct ContextMenuState {
     pub x: f32,
@@ -144,9 +223,13 @@ pub fn icon_for_name_ext(is_dir: bool, ext: &str) -> &'static str {
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "h" | "hpp" | "cs"
         | "java" | "kt" | "swift" | "zig" | "toml" | "json" | "yaml" | "yml" | "sql" | "sh"
         | "ps1" | "html" | "css" => "file-code",
-        "md" | "txt" | "pdf" | "doc" | "docx" | "rtf" | "csv" => "file-text",
+        "csv" | "xlsx" | "xls" | "ods" => "file-spreadsheet",
+        "md" | "txt" | "pdf" | "doc" | "docx" | "rtf" => "file-text",
         "zip" | "7z" | "tar" | "gz" | "xz" | "zst" | "rar" => "archive",
-        "png" | "jpg" | "jpeg" | "svg" | "webp" | "mp4" | "mkv" | "mov" | "gif" | "bmp" => "image",
+        "png" | "jpg" | "jpeg" | "svg" | "webp" | "gif" | "bmp" | "ico" => "image",
+        "mp4" | "mkv" | "mov" | "avi" | "webm" | "wmv" => "video",
+        "mp3" | "wav" | "flac" | "ogg" | "m4a" | "aac" => "music",
+        "exe" | "msi" | "appx" | "msix" | "dll" | "bat" | "cmd" => "box",
         _ => "file",
     }
 }

@@ -144,6 +144,40 @@ mod imp {
         Ok(())
     }
 
+    pub fn open_with_dialog(path: &str) -> Result<()> {
+        let rundll = to_wide("rundll32.exe");
+        let args = to_wide(&format!("shell32.dll,OpenAs_RunDLL {path}"));
+        let open = to_wide("open");
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(open.as_ptr()),
+                PCWSTR(rundll.as_ptr()),
+                PCWSTR(args.as_ptr()),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        check_shell_execute(ret, path)
+    }
+
+    pub fn copy_image_to_clipboard(path: &str) -> Result<()> {
+        let escaped = path.replace('\'', "''");
+        let script = format!(
+            "Add-Type -AssemblyName System.Windows.Forms,System.Drawing; \
+             $img = [System.Drawing.Image]::FromFile('{escaped}'); \
+             [System.Windows.Forms.Clipboard]::SetImage($img); \
+             $img.Dispose()"
+        );
+        let status = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-WindowStyle", "Hidden", "-Command", &script])
+            .status()?;
+        if !status.success() {
+            anyhow::bail!("Copy image failed (exit {status})");
+        }
+        Ok(())
+    }
+
     pub fn move_to_recycle_bin(path: &str) -> Result<()> {
         // SHFileOperationW requires double-null-terminated pFrom
         let mut wide: Vec<u16> = OsString::from(path).encode_wide().collect();
@@ -738,6 +772,14 @@ mod imp {
 
     pub fn show_file_properties(path: &str) -> Result<()> {
         open_containing_folder(path)
+    }
+
+    pub fn open_with_dialog(path: &str) -> Result<()> {
+        open_file(path)
+    }
+
+    pub fn copy_image_to_clipboard(_path: &str) -> Result<()> {
+        Ok(())
     }
 
     pub fn move_to_recycle_bin(path: &str) -> Result<()> {
