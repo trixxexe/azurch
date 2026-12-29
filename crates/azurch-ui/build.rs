@@ -3,7 +3,8 @@ fn main() {
     {
         let mut res = winresource::WindowsResource::new();
         res.set_icon("assets/azurch.ico");
-        res.set_manifest_file("assets/azurch.manifest");
+        // gpui.lib already embeds a Windows manifest (name:1); omit duplicate manifest here
+        // to avoid CVTRES CVT1100 during MSVC linking.
         res.set("ProductName", "Azurch");
         res.set("FileDescription", "Azurch — Fast File Search & Manager");
         res.set("CompanyName", "trixxexe");
