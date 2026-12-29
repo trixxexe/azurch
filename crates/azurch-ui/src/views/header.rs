@@ -21,8 +21,22 @@ impl AzurchApp {
             .border_color(p.border_subtle)
             .child(
                 h_flex()
+                    .flex_1()
+                    .h_full()
                     .gap_3()
                     .items_center()
+                    .window_control_area(WindowControlArea::Drag)
+                    .child(
+                        icon_btn(
+                            "sidebar-toggle",
+                            "list",
+                            self.settings.sidebar_collapsed,
+                            p,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_sidebar(cx);
+                        })),
+                    )
                     .child(
                         h_flex()
                             .gap_2()
@@ -66,14 +80,7 @@ impl AzurchApp {
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(i) = this.selected_idx {
-                                this.quick_look_open = !this.quick_look_open;
-                                if this.quick_look_open {
-                                    this.select_index(i, cx);
-                                } else {
-                                    cx.notify();
-                                }
-                            }
+                            this.toggle_quick_look(cx);
                         })),
                     )
                     .child(
@@ -111,8 +118,7 @@ impl AzurchApp {
                             p,
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
-                            this.show_suggest = !this.show_suggest;
-                            cx.notify();
+                            this.toggle_suggest(cx);
                         })),
                     )
                     .child(
@@ -153,6 +159,63 @@ impl AzurchApp {
                                 this.rebuild_index_now(cx);
                             },
                         )),
+                    )
+                    .child(div().w(px(1.0)).h(px(16.0)).mx_1().bg(p.border_subtle))
+                    .child(
+                        div()
+                            .id("win-min")
+                            .w(px(32.0))
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .hover(|s| s.bg(p.bg_elevated).text_color(p.text_primary))
+                            .on_click(cx.listener(|_, _, _, _| {
+                                azurch_win32::minimize_azurch_window();
+                            }))
+                            .child("─"),
+                    )
+                    .child(
+                        div()
+                            .id("win-max")
+                            .w(px(32.0))
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(p.text_secondary)
+                            .hover(|s| s.bg(p.bg_elevated).text_color(p.text_primary))
+                            .on_click(cx.listener(|_, _, _, _| {
+                                azurch_win32::toggle_maximize_azurch_window();
+                            }))
+                            .child("□"),
+                    )
+                    .child(
+                        div()
+                            .id("win-close")
+                            .w(px(32.0))
+                            .h(px(28.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.bg_elevated))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.settings.close_to_tray {
+                                    azurch_win32::hide_azurch_window();
+                                } else {
+                                    cx.quit();
+                                }
+                            }))
+                            .child(d2_icon("x", 13.0, p.text_secondary)),
                     ),
             )
     }

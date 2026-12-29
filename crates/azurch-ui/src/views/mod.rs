@@ -1,3 +1,4 @@
+mod context_menu;
 mod files;
 mod header;
 mod media_grid;

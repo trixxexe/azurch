@@ -37,6 +37,17 @@ pub struct ToastMessage {
 }
 
 #[derive(Debug, Clone)]
+pub struct ContextMenuState {
+    pub x: f32,
+    pub y: f32,
+    pub path: String,
+    pub name: String,
+    pub parent_path: String,
+    pub is_dir: bool,
+    pub from_fm: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct DriveStat {
     pub root: String,
     pub free_bytes: u64,
@@ -47,6 +58,8 @@ pub struct FmPane {
     pub current_dir: String,
     pub entries: Vec<azurch_core::file_ops::DirEntryInfo>,
     pub selected_idx: Option<usize>,
+    pub selected_set: std::collections::BTreeSet<usize>,
+    pub selection_anchor: Option<usize>,
     pub history_back: Vec<String>,
     pub history_fwd: Vec<String>,
     pub show_hidden: bool,
@@ -63,6 +76,8 @@ impl FmPane {
             current_dir: initial_dir,
             entries: Vec::new(),
             selected_idx: None,
+            selected_set: std::collections::BTreeSet::new(),
+            selection_anchor: None,
             history_back: Vec::new(),
             history_fwd: Vec::new(),
             show_hidden: false,
@@ -149,13 +164,47 @@ pub fn is_image_ext(ext: &str) -> bool {
 
 pub fn read_text_preview(path: &str) -> Option<String> {
     let mut f = File::open(path).ok()?;
-    let mut buf = vec![0u8; 8192];
+    let mut buf = vec![0u8; 16 * 1024];
     let n = f.read(&mut buf).ok()?;
     buf.truncate(n);
+    if buf.is_empty() {
+        return Some("(empty file)".to_string());
+    }
     if buf.contains(&0) {
-        return None;
+        // Hex + ASCII dump fallback (first 512 bytes)
+        let slice = &buf[..buf.len().min(512)];
+        let mut out = String::with_capacity(slice.len() * 4);
+        for (i, chunk) in slice.chunks(16).enumerate() {
+            out.push_str(&format!("{:04X}  ", i * 16));
+            for j in 0..16 {
+                if let Some(b) = chunk.get(j) {
+                    out.push_str(&format!("{b:02X} "));
+                } else {
+                    out.push_str("   ");
+                }
+                if j == 7 {
+                    out.push(' ');
+                }
+            }
+            out.push_str(" |");
+            for &b in chunk {
+                let ch = if (0x20..=0x7E).contains(&b) {
+                    b as char
+                } else {
+                    '.'
+                };
+                out.push(ch);
+            }
+            out.push_str("|\n");
+        }
+        return Some(out);
     }
     let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<&str> = text.lines().take(60).collect();
-    Some(lines.join("\n"))
+    let numbered: Vec<String> = text
+        .lines()
+        .take(120)
+        .enumerate()
+        .map(|(i, line)| format!("{:>3} │ {}", i + 1, line))
+        .collect();
+    Some(numbered.join("\n"))
 }

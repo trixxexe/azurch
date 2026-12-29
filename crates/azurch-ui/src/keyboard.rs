@@ -13,15 +13,28 @@ impl AzurchApp {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
 
+        if key == "escape" && self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+            return;
+        }
+        if key == "escape" && self.fm_editing_path {
+            self.fm_editing_path = false;
+            cx.notify();
+            return;
+        }
         if key == "escape" && self.fm_modal.is_some() {
             self.fm_close_modal(cx);
             return;
         }
-        if self.fm_modal.is_some() {
+        if self.fm_modal.is_some() || self.fm_editing_path {
             return;
         }
 
         if self.page == Page::Files {
+            if ctrl && key.eq_ignore_ascii_case("a") {
+                return self.fm_select_all(cx);
+            }
             if ctrl && shift && key.eq_ignore_ascii_case("n") {
                 return self.fm_open_modal(crate::state::FileOpModalKind::NewFolder, window, cx);
             }
@@ -86,6 +99,9 @@ impl AzurchApp {
             }
         }
 
+        if ctrl && key.eq_ignore_ascii_case("a") && self.page != Page::Settings {
+            return self.select_all_results(cx);
+        }
         if ctrl && key.eq_ignore_ascii_case("k") {
             self.page = Page::Search;
             self.search_input.update(cx, |s, cx| s.focus(window, cx));
@@ -127,14 +143,7 @@ impl AzurchApp {
                 }
             }
             "f3" if self.selected_idx.is_some() => {
-                self.quick_look_open = !self.quick_look_open;
-                if self.quick_look_open
-                    && let Some(i) = self.selected_idx
-                {
-                    self.select_index(i, cx);
-                } else {
-                    cx.notify();
-                }
+                self.toggle_quick_look(cx);
             }
             "down" if !self.results.is_empty() && self.page != Page::Settings => {
                 let next = self

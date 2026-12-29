@@ -10,6 +10,13 @@ pub enum HotkeyAction {
     ToggleWindow,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayAction {
+    ShowHide,
+    RebuildIndex,
+    Quit,
+}
+
 #[derive(Debug, Clone)]
 pub struct LockingProcess {
     pub pid: u32,
@@ -238,12 +245,21 @@ mod imp {
     }
 
     pub fn set_window_dark_mode(dark: bool) {
+        set_window_backdrop(dark, 1);
+    }
+
+    /// Sets Windows 11 dark titlebar + DWM backdrop (`0` = Solid/None, `1` = Mica, `2` = Acrylic).
+    pub fn set_window_backdrop(dark: bool, mode: u32) {
         std::thread::Builder::new()
             .name("azurch-dwm".to_string())
             .spawn(move || {
                 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
                 const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
-                const DWMSBT_MAINWINDOW: i32 = 2; // Windows 11 Mica backdrop
+                let backdrop: i32 = match mode {
+                    1 => 2, // DWMSBT_MAINWINDOW (Mica)
+                    2 => 3, // DWMSBT_TRANSIENTWINDOW (Acrylic)
+                    _ => 1, // DWMSBT_NONE (Solid)
+                };
                 let title = to_wide("Azurch");
                 unsafe {
                     if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
@@ -256,7 +272,6 @@ mod imp {
                             (&value as *const i32).cast(),
                             std::mem::size_of::<i32>() as u32,
                         );
-                        let backdrop: i32 = DWMSBT_MAINWINDOW;
                         let _ = DwmSetWindowAttribute(
                             hwnd,
                             DWMWA_SYSTEMBACKDROP_TYPE,
@@ -267,6 +282,120 @@ mod imp {
                 }
             })
             .ok();
+    }
+
+    /// Reads the Windows system accent color as `0xRRGGBB` from `HKCU\Software\Microsoft\Windows\DWM`.
+    pub fn get_system_accent_color() -> Option<u32> {
+        use windows::Win32::System::Registry::{
+            RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY_CURRENT_USER, KEY_READ,
+        };
+        let subkey = to_wide("Software\\Microsoft\\Windows\\DWM");
+        let val_name = to_wide("AccentColor");
+        let mut hkey = Default::default();
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut hkey,
+            )
+        };
+        if status.0 != 0 {
+            return None;
+        }
+        let mut data = 0u32;
+        let mut data_len = std::mem::size_of::<u32>() as u32;
+        let ok = unsafe {
+            RegQueryValueExW(
+                hkey,
+                PCWSTR(val_name.as_ptr()),
+                None,
+                None,
+                Some((&mut data as *mut u32).cast()),
+                Some(&mut data_len),
+            )
+            .0 == 0
+        };
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        if !ok {
+            return None;
+        }
+        // Registry AccentColor is 0xAABBGGRR -> convert to 0xRRGGBB.
+        let r = data & 0xFF;
+        let g = (data >> 8) & 0xFF;
+        let b = (data >> 16) & 0xFF;
+        Some((r << 16) | (g << 8) | b)
+    }
+
+    /// Terminates a locking process by PID (called only after explicit user confirmation).
+    pub fn terminate_process(pid: u32) -> Result<()> {
+        use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+        unsafe {
+            let handle = OpenProcess(PROCESS_TERMINATE, false, pid)?;
+            let res = TerminateProcess(handle, 1);
+            let _ = CloseHandle(handle);
+            res?;
+        }
+        Ok(())
+    }
+
+    pub fn minimize_azurch_window() {
+        use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+        let title = to_wide("Azurch");
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.0.is_null()
+            {
+                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            }
+        }
+    }
+
+    pub fn toggle_maximize_azurch_window() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsZoomed, SW_MAXIMIZE};
+        let title = to_wide("Azurch");
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.0.is_null()
+            {
+                if IsZoomed(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                } else {
+                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                }
+            }
+        }
+    }
+
+    pub fn hide_azurch_window() {
+        use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
+        let title = to_wide("Azurch");
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.0.is_null()
+            {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+        }
+    }
+
+    pub fn toggle_azurch_visibility() {
+        use windows::Win32::UI::WindowsAndMessaging::{IsWindowVisible, SW_HIDE};
+        let title = to_wide("Azurch");
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                && !hwnd.0.is_null()
+            {
+                if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                } else {
+                    summon_azurch_window();
+                }
+            }
+        }
     }
 
     /// Returns `(free_bytes, total_bytes)` for a drive root (e.g. `C:\` or `D:\`).
@@ -346,18 +475,29 @@ mod imp {
         rx
     }
 
-    /// Spawns a native Windows system tray icon that summons Azurch on click.
-    pub fn start_system_tray() {
+    /// Spawns a native Windows system tray icon with left-click summon and right-click menu.
+    pub fn start_system_tray() -> Receiver<TrayAction> {
+        use std::sync::OnceLock;
+        use windows::Win32::Foundation::POINT;
         use windows::Win32::UI::Shell::{
             Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DefWindowProcW, DispatchMessageW, LoadIconW, RegisterClassW,
-            TranslateMessage, HWND_MESSAGE, IDI_APPLICATION, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
-            WM_USER, WNDCLASSW,
+            AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+            DispatchMessageW, GetCursorPos, LoadIconW, RegisterClassW, TrackPopupMenu,
+            TranslateMessage, HWND_MESSAGE, IDI_APPLICATION, MF_SEPARATOR, MF_STRING,
+            TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, WM_LBUTTONDBLCLK, WM_LBUTTONUP,
+            WM_RBUTTONUP, WM_USER, WNDCLASSW,
         };
 
         const TRAY_MSG: u32 = WM_USER + 0x41;
+        const IDM_SHOW_HIDE: u32 = 1001;
+        const IDM_REBUILD: u32 = 1002;
+        const IDM_QUIT: u32 = 1003;
+
+        static TRAY_TX: OnceLock<crossbeam_channel::Sender<TrayAction>> = OnceLock::new();
+        let (tx, rx) = unbounded();
+        let _ = TRAY_TX.set(tx);
 
         unsafe extern "system" fn tray_wnd_proc(
             hwnd: HWND,
@@ -369,6 +509,65 @@ mod imp {
                 let ev = lparam.0 as u32;
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
                     summon_azurch_window();
+                } else if ev == WM_RBUTTONUP {
+                    unsafe {
+                        if let Ok(menu) = CreatePopupMenu() {
+                            let show_txt = to_wide("Show / Hide Azurch");
+                            let rebuild_txt = to_wide("Rebuild Index");
+                            let quit_txt = to_wide("Quit Azurch");
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                IDM_SHOW_HIDE as usize,
+                                PCWSTR(show_txt.as_ptr()),
+                            );
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                IDM_REBUILD as usize,
+                                PCWSTR(rebuild_txt.as_ptr()),
+                            );
+                            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+                            let _ = AppendMenuW(
+                                menu,
+                                MF_STRING,
+                                IDM_QUIT as usize,
+                                PCWSTR(quit_txt.as_ptr()),
+                            );
+                            let mut pt = POINT::default();
+                            let _ = GetCursorPos(&mut pt);
+                            let _ = SetForegroundWindow(hwnd);
+                            let cmd = TrackPopupMenu(
+                                menu,
+                                TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RETURNCMD,
+                                pt.x,
+                                pt.y,
+                                None,
+                                hwnd,
+                                None,
+                            );
+                            let _ = DestroyMenu(menu);
+                            match cmd.0 as u32 {
+                                IDM_SHOW_HIDE => {
+                                    toggle_azurch_visibility();
+                                    if let Some(tx) = TRAY_TX.get() {
+                                        let _ = tx.send(TrayAction::ShowHide);
+                                    }
+                                }
+                                IDM_REBUILD => {
+                                    if let Some(tx) = TRAY_TX.get() {
+                                        let _ = tx.send(TrayAction::RebuildIndex);
+                                    }
+                                }
+                                IDM_QUIT => {
+                                    if let Some(tx) = TRAY_TX.get() {
+                                        let _ = tx.send(TrayAction::Quit);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
                 }
                 return windows::Win32::Foundation::LRESULT(0);
             }
@@ -431,6 +630,7 @@ mod imp {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
             })
             .ok();
+        rx
     }
 
     pub fn is_startup_enabled() -> bool {
@@ -559,6 +759,24 @@ mod imp {
 
     pub fn set_window_dark_mode(_dark: bool) {}
 
+    pub fn set_window_backdrop(_dark: bool, _mode: u32) {}
+
+    pub fn get_system_accent_color() -> Option<u32> {
+        None
+    }
+
+    pub fn terminate_process(_pid: u32) -> Result<()> {
+        Ok(())
+    }
+
+    pub fn minimize_azurch_window() {}
+
+    pub fn toggle_maximize_azurch_window() {}
+
+    pub fn hide_azurch_window() {}
+
+    pub fn toggle_azurch_visibility() {}
+
     pub fn get_drive_space(_root: &str) -> Option<(u64, u64)> {
         None
     }
@@ -574,7 +792,10 @@ mod imp {
         rx
     }
 
-    pub fn start_system_tray() {}
+    pub fn start_system_tray() -> Receiver<TrayAction> {
+        let (_tx, rx) = unbounded();
+        rx
+    }
 
     pub fn is_startup_enabled() -> bool {
         false

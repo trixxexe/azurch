@@ -29,6 +29,33 @@ impl ThemeKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BackdropMode {
+    Solid,
+    Mica,
+    Acrylic,
+}
+
+impl BackdropMode {
+    pub const ALL: [Self; 3] = [Self::Solid, Self::Mica, Self::Acrylic];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Solid => "Solid",
+            Self::Mica => "Mica",
+            Self::Acrylic => "Acrylic",
+        }
+    }
+
+    pub fn dwm_code(self) -> u32 {
+        match self {
+            Self::Solid => 0,
+            Self::Mica => 1,
+            Self::Acrylic => 2,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RowDensity {
     Compact,
     Default,
@@ -59,6 +86,10 @@ impl RowDensity {
 #[serde(default)]
 pub struct AzurchSettings {
     pub theme: ThemeKind,
+    pub backdrop: BackdropMode,
+    pub use_system_accent: bool,
+    pub close_to_tray: bool,
+    pub sidebar_collapsed: bool,
     pub density: RowDensity,
     /// UI zoom percent (80..=140), applied via `window.set_rem_size`.
     pub ui_scale: u32,
@@ -78,6 +109,10 @@ impl Default for AzurchSettings {
     fn default() -> Self {
         Self {
             theme: ThemeKind::AzureDark,
+            backdrop: BackdropMode::Mica,
+            use_system_accent: false,
+            close_to_tray: true,
+            sidebar_collapsed: false,
             density: RowDensity::Default,
             ui_scale: 100,
             show_preview: true,

@@ -109,7 +109,8 @@ impl AzurchApp {
                         for ix in range {
                             let row = &this.results[ix];
                             let entry = &row.entry;
-                            let selected = this.selected_idx == Some(ix);
+                            let selected = this.selected_idx == Some(ix)
+                                || this.selected_set.contains(&ix);
                             let icon_name = icon_for_entry(entry);
                             let size_str = if entry.is_dir {
                                 "—".to_string()
@@ -138,11 +139,38 @@ impl AzurchApp {
                                             .hover(|s| s.bg(p.bg_elevated))
                                     })
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                        this.select_index(ix, cx);
+                                        let mods = ev.modifiers();
+                                        this.select_with_modifiers(
+                                            ix,
+                                            mods.control,
+                                            mods.shift,
+                                            cx,
+                                        );
                                         if ev.click_count() >= 2 {
                                             this.open_selected();
                                         }
                                     }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            if !this.selected_set.contains(&ix) {
+                                                this.select_index(ix, cx);
+                                            }
+                                            if let Some(row) = this.results.get(ix) {
+                                                this.context_menu =
+                                                    Some(crate::state::ContextMenuState {
+                                                        x: f32::from(ev.position.x),
+                                                        y: f32::from(ev.position.y),
+                                                        path: row.entry.full_path.clone(),
+                                                        name: row.entry.name.clone(),
+                                                        parent_path: row.entry.parent_path.clone(),
+                                                        is_dir: row.entry.is_dir,
+                                                        from_fm: false,
+                                                    });
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
                                     .child(
                                         div()
                                             .w(px(32.0))

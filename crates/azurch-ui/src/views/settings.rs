@@ -63,7 +63,60 @@ impl AzurchApp {
                                         }),
                                     )
                                 }),
-                            )),
+                            ))
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("Backdrop"),
+                                    )
+                                    .child(h_flex().gap_1().flex_wrap().children(
+                                        crate::settings::BackdropMode::ALL
+                                            .into_iter()
+                                            .enumerate()
+                                            .map(|(ix, bm)| {
+                                                let active = self.settings.backdrop == bm;
+                                                seg_btn(("bd-btn", ix), bm.label(), active, p)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.set_backdrop(bm, window, cx);
+                                                        },
+                                                    ))
+                                            }),
+                                    )),
+                            )
+                            .child(
+                                h_flex()
+                                    .gap_3()
+                                    .items_center()
+                                    .child(
+                                        div()
+                                            .w(px(64.0))
+                                            .text_xs()
+                                            .text_color(p.text_muted)
+                                            .child("Accent"),
+                                    )
+                                    .child(
+                                        seg_btn(
+                                            "sys-accent-toggle",
+                                            if self.settings.use_system_accent {
+                                                "Windows System Accent"
+                                            } else {
+                                                "Theme Default"
+                                            },
+                                            self.settings.use_system_accent,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.toggle_system_accent(window, cx);
+                                        })),
+                                    ),
+                            ),
                     )
                     .child(
                         v_flex()
@@ -237,6 +290,26 @@ impl AzurchApp {
                                                 this.startup_enabled = next;
                                                 cx.notify();
                                             }
+                                        })),
+                                    )
+                                    .child(
+                                        toolbar_btn(
+                                            "cfg-close-tray",
+                                            "panel-right",
+                                            if self.settings.close_to_tray {
+                                                "Close to Tray On"
+                                            } else {
+                                                "Close to Tray Off"
+                                            },
+                                            self.settings.close_to_tray,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.settings.close_to_tray =
+                                                !this.settings.close_to_tray;
+                                            this.settings.save();
+                                            cx.notify();
                                         })),
                                     )
                                     .child(

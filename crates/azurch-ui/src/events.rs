@@ -168,10 +168,30 @@ impl AzurchApp {
                             });
                         }
 
+                        while let Ok(tray_action) = app.tray_rx.try_recv() {
+                            match tray_action {
+                                azurch_win32::TrayAction::ShowHide => {
+                                    let _ = win_handle.update(cx, |_, window, cx| {
+                                        app.search_input.update(cx, |s, cx| s.focus(window, cx));
+                                    });
+                                }
+                                azurch_win32::TrayAction::RebuildIndex => {
+                                    app.rebuild_index_now(cx);
+                                }
+                                azurch_win32::TrayAction::Quit => {
+                                    cx.quit();
+                                    return;
+                                }
+                            }
+                        }
+
                         if let Some(ref toast) = app.toast
                             && std::time::Instant::now() >= toast.expires_at
                         {
-                            app.toast = None;
+                            app.toast_anim.animate_to(0.0);
+                            if app.toast_anim.value <= 0.05 {
+                                app.toast = None;
+                            }
                             ui_dirty = true;
                         }
 

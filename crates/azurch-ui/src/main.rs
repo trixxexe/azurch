@@ -72,37 +72,50 @@ fn main() {
     engine.start_indexing(custom_roots);
 
     let hotkey_rx = azurch_win32::start_global_hotkey_listener();
-    azurch_win32::start_system_tray();
+    let tray_rx = azurch_win32::start_system_tray();
 
     gpui_kit::application()
         .with_assets(AzurchAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            let initial_palette = AzurchPalette::for_theme(loaded_settings.theme);
+            let initial_palette = AzurchPalette::for_theme_with(
+                loaded_settings.theme,
+                loaded_settings.backdrop,
+                loaded_settings.use_system_accent,
+            );
+            let initial_backdrop = loaded_settings.backdrop;
             let engine_for_window = Arc::clone(&engine);
             let settings_for_window = loaded_settings.clone();
             let hotkey_for_window = hotkey_rx.clone();
+            let tray_for_window = tray_rx.clone();
+            let window_background = match initial_backdrop {
+                settings::BackdropMode::Solid => WindowBackgroundAppearance::Opaque,
+                settings::BackdropMode::Mica => WindowBackgroundAppearance::MicaBackdrop,
+                settings::BackdropMode::Acrylic => WindowBackgroundAppearance::Blurred,
+            };
             let window_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
                     None,
                     size(px(1280.0), px(800.0)),
                     cx,
                 ))),
+                window_background,
                 titlebar: Some(TitlebarOptions {
                     title: Some("Azurch".into()),
-                    appears_transparent: false,
+                    appears_transparent: true,
                     ..Default::default()
                 }),
                 ..Default::default()
             };
 
             gpui_kit::open_window(window_opts, cx, move |window, cx| {
-                initial_palette.sync_platform(Some(window), cx);
+                initial_palette.sync_platform(initial_backdrop, Some(window), cx);
                 cx.new(|cx| {
                     AzurchApp::new(
                         engine_for_window,
                         settings_for_window,
                         hotkey_for_window,
+                        tray_for_window,
                         window,
                         cx,
                     )

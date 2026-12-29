@@ -136,7 +136,17 @@ impl AzurchApp {
                         .border_b_1()
                         .border_color(p.border_subtle)
                         .text_xs()
-                        .child(meta_row("Size", &format_bytes(entry.size), p))
+                        .child(meta_row(
+                            if entry.is_dir { "Folder Size" } else { "Size" },
+                            &if entry.is_dir {
+                                self.preview_dir_size
+                                    .map(format_bytes)
+                                    .unwrap_or_else(|| "Calculating...".to_string())
+                            } else {
+                                format_bytes(entry.size)
+                            },
+                            p,
+                        ))
                         .child(meta_row("Modified", &format_timestamp(entry.modified_secs), p))
                         .child(meta_row("ID", &format!("0x{:X}", entry.frn), p))
                         .when_some(self.preview_sha256.as_ref(), |el, hash| {
@@ -168,12 +178,111 @@ impl AzurchApp {
                                         format!("Locked ({})", locks.len())
                                     }),
                             )
-                            .children(locks.iter().take(5).map(|lp| {
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_color(p.text_secondary)
-                                    .child(format!("{}  PID {}", lp.name, lp.pid))
-                            })),
+                            .children(locks.iter().take(5).enumerate().map(|(lx, lp)| {
+                                let pid = lp.pid;
+                                let pname = lp.name.clone();
+                                h_flex()
+                                    .justify_between()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_color(p.text_secondary)
+                                            .truncate()
+                                            .child(format!("{}  PID {}", lp.name, lp.pid)),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("kill-ask", lx))
+                                            .px_2()
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .border_1()
+                                            .border_color(p.border_subtle)
+                                            .text_color(p.text_secondary)
+                                            .hover(|s| {
+                                                s.bg(p.bg_elevated).text_color(p.text_primary)
+                                            })
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.confirm_kill_pid = Some((pid, pname.clone()));
+                                                cx.notify();
+                                            }))
+                                            .child("End"),
+                                    )
+                            }))
+                            .when_some(self.confirm_kill_pid.as_ref(), |el, (pid, name)| {
+                                let kill_pid = *pid;
+                                let kill_name = name.clone();
+                                el.child(
+                                    h_flex()
+                                        .mt_1()
+                                        .p_2()
+                                        .gap_2()
+                                        .items_center()
+                                        .justify_between()
+                                        .rounded_sm()
+                                        .bg(p.bg_elevated)
+                                        .border_1()
+                                        .border_color(p.accent)
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_color(p.text_primary)
+                                                .truncate()
+                                                .child(format!("Kill {name} ({pid})?")),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1()
+                                                .child(
+                                                    div()
+                                                        .id("kill-yes")
+                                                        .px_2()
+                                                        .h(px(20.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .bg(p.accent)
+                                                        .text_color(p.text_primary)
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.kill_locking_process(
+                                                                    kill_pid,
+                                                                    kill_name.clone(),
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Kill"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .id("kill-no")
+                                                        .px_2()
+                                                        .h(px(20.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .border_1()
+                                                        .border_color(p.border_subtle)
+                                                        .text_color(p.text_secondary)
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.confirm_kill_pid = None;
+                                                                cx.notify();
+                                                            },
+                                                        ))
+                                                        .child("Cancel"),
+                                                ),
+                                        ),
+                                )
+                            }),
                     )
                 })
                 .when(
@@ -280,10 +389,11 @@ pub(super) fn render_preview_body(
             .into_any_element()
     } else {
         div()
+            .id("preview-text-scroll")
             .flex_1()
             .p_4()
             .bg(p.bg_base)
-            .overflow_hidden()
+            .overflow_y_scroll()
             .font_family(MONO_FONT)
             .text_xs()
             .text_color(p.text_secondary)

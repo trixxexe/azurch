@@ -104,10 +104,12 @@ impl AzurchApp {
                         ))),
                 )
             })
-            .when(self.show_suggest, |el| {
+            .when(self.show_suggest || self.suggest_anim.value > 0.02, |el| {
+                let alpha = self.suggest_anim.value.clamp(0.0, 1.0);
                 el.child(
                     v_flex()
                         .w_full()
+                        .opacity(alpha)
                         .px_4()
                         .py_2()
                         .gap_2()

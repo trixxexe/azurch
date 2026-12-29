@@ -1,6 +1,6 @@
-use crate::settings::ThemeKind;
+use crate::settings::{BackdropMode, ThemeKind};
 use gpui_kit::component::theme::{Theme, ThemeMode};
-use gpui_kit::{rgb, rgba, App, Hsla, Window};
+use gpui_kit::{rgb, rgba, App, Hsla, Window, WindowBackgroundAppearance};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "windows")]
@@ -36,12 +36,28 @@ impl Default for AzurchPalette {
 
 impl AzurchPalette {
     pub fn for_theme(kind: ThemeKind) -> Self {
-        match kind {
+        Self::for_theme_with(kind, BackdropMode::Solid, false)
+    }
+
+    pub fn for_theme_with(kind: ThemeKind, backdrop: BackdropMode, use_system_accent: bool) -> Self {
+        let mut pal = match kind {
             ThemeKind::AzureDark => Self {
                 is_dark: true,
-                bg_base: rgb(0x0B0C0E).into(),
-                bg_surface: rgb(0x121418).into(),
-                bg_elevated: rgb(0x1A1D24).into(),
+                bg_base: match backdrop {
+                    BackdropMode::Solid => rgb(0x0B0C0E).into(),
+                    BackdropMode::Mica => rgba(0x0B0C0EC7).into(),
+                    BackdropMode::Acrylic => rgba(0x0B0C0E9E).into(),
+                },
+                bg_surface: match backdrop {
+                    BackdropMode::Solid => rgb(0x121418).into(),
+                    BackdropMode::Mica => rgba(0x121418D1).into(),
+                    BackdropMode::Acrylic => rgba(0x121418AD).into(),
+                },
+                bg_elevated: match backdrop {
+                    BackdropMode::Solid => rgb(0x1A1D24).into(),
+                    BackdropMode::Mica => rgba(0x1A1D24E0).into(),
+                    BackdropMode::Acrylic => rgba(0x1A1D24C7).into(),
+                },
                 border_subtle: rgb(0x232732).into(),
                 text_primary: rgb(0xEDEDEF).into(),
                 text_secondary: rgb(0x8E95A5).into(),
@@ -51,9 +67,21 @@ impl AzurchPalette {
             },
             ThemeKind::Obsidian => Self {
                 is_dark: true,
-                bg_base: rgb(0x09090B).into(),
-                bg_surface: rgb(0x101013).into(),
-                bg_elevated: rgb(0x18181C).into(),
+                bg_base: match backdrop {
+                    BackdropMode::Solid => rgb(0x09090B).into(),
+                    BackdropMode::Mica => rgba(0x09090BC7).into(),
+                    BackdropMode::Acrylic => rgba(0x09090B9E).into(),
+                },
+                bg_surface: match backdrop {
+                    BackdropMode::Solid => rgb(0x101013).into(),
+                    BackdropMode::Mica => rgba(0x101013D1).into(),
+                    BackdropMode::Acrylic => rgba(0x101013AD).into(),
+                },
+                bg_elevated: match backdrop {
+                    BackdropMode::Solid => rgb(0x18181C).into(),
+                    BackdropMode::Mica => rgba(0x18181CE0).into(),
+                    BackdropMode::Acrylic => rgba(0x18181CC7).into(),
+                },
                 border_subtle: rgb(0x242429).into(),
                 text_primary: rgb(0xEDEDEF).into(),
                 text_secondary: rgb(0x90909B).into(),
@@ -63,9 +91,21 @@ impl AzurchPalette {
             },
             ThemeKind::Nord => Self {
                 is_dark: true,
-                bg_base: rgb(0x242933).into(),
-                bg_surface: rgb(0x2B303C).into(),
-                bg_elevated: rgb(0x333947).into(),
+                bg_base: match backdrop {
+                    BackdropMode::Solid => rgb(0x242933).into(),
+                    BackdropMode::Mica => rgba(0x242933C7).into(),
+                    BackdropMode::Acrylic => rgba(0x2429339E).into(),
+                },
+                bg_surface: match backdrop {
+                    BackdropMode::Solid => rgb(0x2B303C).into(),
+                    BackdropMode::Mica => rgba(0x2B303CD1).into(),
+                    BackdropMode::Acrylic => rgba(0x2B303CAD).into(),
+                },
+                bg_elevated: match backdrop {
+                    BackdropMode::Solid => rgb(0x333947).into(),
+                    BackdropMode::Mica => rgba(0x333947E0).into(),
+                    BackdropMode::Acrylic => rgba(0x333947C7).into(),
+                },
                 border_subtle: rgb(0x3F4656).into(),
                 text_primary: rgb(0xECEFF4).into(),
                 text_secondary: rgb(0xA8B1C2).into(),
@@ -75,9 +115,21 @@ impl AzurchPalette {
             },
             ThemeKind::FluentLight => Self {
                 is_dark: false,
-                bg_base: rgb(0xF5F6F8).into(),
-                bg_surface: rgb(0xFFFFFF).into(),
-                bg_elevated: rgb(0xECEEF2).into(),
+                bg_base: match backdrop {
+                    BackdropMode::Solid => rgb(0xF5F6F8).into(),
+                    BackdropMode::Mica => rgba(0xF5F6F8D1).into(),
+                    BackdropMode::Acrylic => rgba(0xF5F6F8AD).into(),
+                },
+                bg_surface: match backdrop {
+                    BackdropMode::Solid => rgb(0xFFFFFF).into(),
+                    BackdropMode::Mica => rgba(0xFFFFFFDB).into(),
+                    BackdropMode::Acrylic => rgba(0xFFFFFFBF).into(),
+                },
+                bg_elevated: match backdrop {
+                    BackdropMode::Solid => rgb(0xECEEF2).into(),
+                    BackdropMode::Mica => rgba(0xECEEF2E6).into(),
+                    BackdropMode::Acrylic => rgba(0xECEEF2CC).into(),
+                },
                 border_subtle: rgb(0xDFE3EA).into(),
                 text_primary: rgb(0x111827).into(),
                 text_secondary: rgb(0x5B6475).into(),
@@ -85,17 +137,33 @@ impl AzurchPalette {
                 accent: rgb(0x2563EB).into(),
                 backdrop: rgba(0x00000066).into(),
             },
+        };
+        if use_system_accent
+            && let Some(sys_rgb) = azurch_win32::get_system_accent_color()
+        {
+            pal.accent = rgb(sys_rgb).into();
         }
+        pal
     }
 
-    /// Synchronizes GPUI Kit's internal widget theme and the native Windows DWM titlebar.
-    pub fn sync_platform(&self, window: Option<&mut Window>, cx: &mut App) {
+    /// Synchronizes GPUI Kit's internal widget theme and the native Windows DWM titlebar + backdrop.
+    pub fn sync_platform(&self, backdrop: BackdropMode, window: Option<&mut Window>, cx: &mut App) {
         let mode = if self.is_dark {
             ThemeMode::Dark
         } else {
             ThemeMode::Light
         };
-        Theme::change(mode, window, cx);
+        if let Some(win) = window {
+            let appearance = match backdrop {
+                BackdropMode::Solid => WindowBackgroundAppearance::Opaque,
+                BackdropMode::Mica => WindowBackgroundAppearance::MicaBackdrop,
+                BackdropMode::Acrylic => WindowBackgroundAppearance::Blurred,
+            };
+            win.set_background_appearance(appearance);
+            Theme::change(mode, Some(win), cx);
+        } else {
+            Theme::change(mode, None, cx);
+        }
         let t = Theme::global_mut(cx);
         t.background = self.bg_surface;
         t.foreground = self.text_primary;
@@ -106,7 +174,7 @@ impl AzurchPalette {
         t.caret = self.text_primary;
         t.scrollbar_thumb = self.border_subtle;
         t.scrollbar_thumb_hover = self.text_muted;
-        azurch_win32::set_window_dark_mode(self.is_dark);
+        azurch_win32::set_window_backdrop(self.is_dark, backdrop.dwm_code());
     }
 }
 

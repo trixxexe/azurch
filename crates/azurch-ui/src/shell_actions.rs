@@ -143,20 +143,36 @@ impl AzurchApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let out_path = dir.join(format!("azurch_export_{ts}.csv"));
-        let rows: Vec<(String, String, String, u64, String)> = self
-            .results
-            .iter()
-            .map(|row| {
-                let e = &row.entry;
-                (
-                    e.name.clone(),
-                    e.full_path.clone(),
-                    e.extension.clone(),
-                    e.size,
-                    format_timestamp(e.modified_secs),
-                )
-            })
-            .collect();
+        let rows: Vec<(String, String, String, u64, String)> = if self.selected_set.len() > 1 {
+            self.selected_set
+                .iter()
+                .filter_map(|&i| self.results.get(i))
+                .map(|row| {
+                    let e = &row.entry;
+                    (
+                        e.name.clone(),
+                        e.full_path.clone(),
+                        e.extension.clone(),
+                        e.size,
+                        format_timestamp(e.modified_secs),
+                    )
+                })
+                .collect()
+        } else {
+            self.results
+                .iter()
+                .map(|row| {
+                    let e = &row.entry;
+                    (
+                        e.name.clone(),
+                        e.full_path.clone(),
+                        e.extension.clone(),
+                        e.size,
+                        format_timestamp(e.modified_secs),
+                    )
+                })
+                .collect()
+        };
         self.status_note = format!("Exporting {} rows...", rows.len());
         cx.notify();
 
@@ -206,9 +222,79 @@ impl AzurchApp {
         cx: &mut Context<Self>,
     ) {
         self.settings.theme = theme;
-        self.palette = AzurchPalette::for_theme(theme);
-        self.palette.sync_platform(Some(window), cx);
+        self.palette = AzurchPalette::for_theme_with(
+            theme,
+            self.settings.backdrop,
+            self.settings.use_system_accent,
+        );
+        self.palette
+            .sync_platform(self.settings.backdrop, Some(window), cx);
         self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn set_backdrop(
+        &mut self,
+        backdrop: crate::settings::BackdropMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.backdrop = backdrop;
+        self.palette = AzurchPalette::for_theme_with(
+            self.settings.theme,
+            backdrop,
+            self.settings.use_system_accent,
+        );
+        self.palette.sync_platform(backdrop, Some(window), cx);
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_system_accent(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.settings.use_system_accent = !self.settings.use_system_accent;
+        self.palette = AzurchPalette::for_theme_with(
+            self.settings.theme,
+            self.settings.backdrop,
+            self.settings.use_system_accent,
+        );
+        self.palette
+            .sync_platform(self.settings.backdrop, Some(window), cx);
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        self.settings.sidebar_collapsed = !self.settings.sidebar_collapsed;
+        let target = if self.settings.sidebar_collapsed {
+            48.0
+        } else {
+            168.0
+        };
+        self.sidebar_anim.animate_to(target);
+        self.settings.save();
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
+        if self.selected_idx.is_none() && !self.quick_look_open {
+            return;
+        }
+        self.quick_look_open = !self.quick_look_open;
+        self.quick_look_anim
+            .animate_to(if self.quick_look_open { 1.0 } else { 0.0 });
+        if self.quick_look_open
+            && let Some(i) = self.selected_idx
+        {
+            self.select_index(i, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn toggle_suggest(&mut self, cx: &mut Context<Self>) {
+        self.show_suggest = !self.show_suggest;
+        self.suggest_anim
+            .animate_to(if self.show_suggest { 1.0 } else { 0.0 });
         cx.notify();
     }
 

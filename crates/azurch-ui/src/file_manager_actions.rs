@@ -18,6 +18,7 @@ impl AzurchApp {
             is_error,
             expires_at: Instant::now() + Duration::from_millis(2800),
         });
+        self.toast_anim.animate_to(1.0);
         cx.notify();
     }
 
@@ -155,9 +156,76 @@ impl AzurchApp {
             && row_idx < pane.entries.len()
         {
             pane.selected_idx = Some(row_idx);
+            pane.selected_set.clear();
+            pane.selected_set.insert(row_idx);
+            pane.selection_anchor = Some(row_idx);
             pane.scroll.scroll_to_item(row_idx, ScrollStrategy::Top);
             cx.notify();
         }
+    }
+
+    pub(crate) fn fm_select_with_modifiers(
+        &mut self,
+        pane_idx: usize,
+        row_idx: usize,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        self.fm_active_pane = pane_idx;
+        let Some(pane) = self.fm_panes.get_mut(pane_idx) else {
+            return;
+        };
+        if row_idx >= pane.entries.len() {
+            return;
+        }
+        if shift && let Some(anchor) = pane.selection_anchor {
+            let (lo, hi) = if anchor <= row_idx {
+                (anchor, row_idx)
+            } else {
+                (row_idx, anchor)
+            };
+            pane.selected_set.clear();
+            for i in lo..=hi {
+                pane.selected_set.insert(i);
+            }
+            pane.selected_idx = Some(row_idx);
+        } else if ctrl {
+            if !pane.selected_set.remove(&row_idx) {
+                pane.selected_set.insert(row_idx);
+            }
+            pane.selected_idx = Some(row_idx);
+            pane.selection_anchor = Some(row_idx);
+        } else {
+            pane.selected_set.clear();
+            pane.selected_set.insert(row_idx);
+            pane.selected_idx = Some(row_idx);
+            pane.selection_anchor = Some(row_idx);
+        }
+        pane.scroll.scroll_to_item(row_idx, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    pub(crate) fn fm_select_all(&mut self, cx: &mut Context<Self>) {
+        let pane = &mut self.fm_panes[self.fm_active_pane];
+        pane.selected_set.clear();
+        for i in 0..pane.entries.len() {
+            pane.selected_set.insert(i);
+        }
+        if !pane.entries.is_empty() && pane.selected_idx.is_none() {
+            pane.selected_idx = Some(0);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn fm_start_edit_path(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.fm_panes[self.fm_active_pane].current_dir.clone();
+        self.fm_editing_path = true;
+        self.fm_path_input.update(cx, |s, cx| {
+            s.set_value(cur, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
     }
 
     pub(crate) fn fm_open_entry(&mut self, pane_idx: usize, row_idx: usize, cx: &mut Context<Self>) {

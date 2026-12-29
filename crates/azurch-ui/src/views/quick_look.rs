@@ -12,16 +12,19 @@ impl AzurchApp {
         let p = self.palette;
         let selected = self.selected_idx.and_then(|i| self.results.get(i));
 
+        let alpha = self.quick_look_anim.value.clamp(0.0, 1.0);
         div()
             .id("quick-look-backdrop")
             .absolute()
             .inset_0()
+            .opacity(alpha)
             .bg(p.backdrop)
             .flex()
             .items_center()
             .justify_center()
             .on_click(cx.listener(|this, _, _, cx| {
                 this.quick_look_open = false;
+                this.quick_look_anim.animate_to(0.0);
                 cx.notify();
             }))
             .child(
@@ -102,6 +105,7 @@ impl AzurchApp {
                                         .child(icon_btn("ql-close", "x", false, p).on_click(
                                             cx.listener(|this, _, _, cx| {
                                                 this.quick_look_open = false;
+                                                this.quick_look_anim.animate_to(0.0);
                                                 cx.notify();
                                             }),
                                         )),

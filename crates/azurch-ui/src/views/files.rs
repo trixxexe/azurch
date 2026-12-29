@@ -1,7 +1,7 @@
 use crate::app::AzurchApp;
 use crate::icons::d2_icon;
 use crate::state::{icon_for_name_ext, FileOpModalKind};
-use crate::theme::{format_bytes, format_timestamp, middle_truncate_path, MONO_FONT};
+use crate::theme::{format_bytes, format_timestamp, MONO_FONT};
 use crate::widgets::{icon_btn, toolbar_btn};
 use azurch_core::query::{SortColumn, SortDirection};
 use gpui_kit::component::{h_flex, input::Input, v_flex};
@@ -121,7 +121,7 @@ impl AzurchApp {
                             ),
                     ),
             )
-            // Breadcrumb & clipboard status strip
+            // Segment-clickable & editable breadcrumb path bar
             .child(
                 h_flex()
                     .w_full()
@@ -133,21 +133,85 @@ impl AzurchApp {
                     .bg(p.bg_base)
                     .border_b_1()
                     .border_color(p.border_subtle)
-                    .child(
+                    .child(if self.fm_editing_path {
                         h_flex()
+                            .flex_1()
+                            .gap_1()
+                            .items_center()
+                            .child(div().flex_1().child(Input::new(&self.fm_path_input)))
+                            .child(
+                                icon_btn("fm-path-cancel", "x", false, p).on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.fm_editing_path = false;
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .into_any_element()
+                    } else {
+                        let sep = if active_dir.contains('\\') { '\\' } else { '/' };
+                        let mut accum = String::new();
+                        let segs: Vec<(String, String)> = active_dir
+                            .split(sep)
+                            .filter(|s| !s.is_empty())
+                            .map(|seg| {
+                                if accum.is_empty() {
+                                    accum.push_str(seg);
+                                    if seg.ends_with(':') {
+                                        accum.push(sep);
+                                    }
+                                } else {
+                                    if !accum.ends_with(sep) {
+                                        accum.push(sep);
+                                    }
+                                    accum.push_str(seg);
+                                }
+                                (seg.to_string(), accum.clone())
+                            })
+                            .collect();
+                        h_flex()
+                            .flex_1()
                             .gap_1()
                             .items_center()
                             .overflow_hidden()
                             .child(d2_icon("folder-open", 14.0, p.accent))
+                            .children(segs.into_iter().enumerate().map(|(ix, (label, target))| {
+                                h_flex()
+                                    .gap_1()
+                                    .items_center()
+                                    .when(ix > 0, |el| {
+                                        el.child(div().text_xs().text_color(p.text_muted).child("›"))
+                                    })
+                                    .child(
+                                        div()
+                                            .id(("fm-crumb", ix))
+                                            .px_1()
+                                            .rounded_sm()
+                                            .cursor_pointer()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_color(p.text_primary)
+                                            .hover(|s| s.bg(p.bg_elevated))
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                this.fm_navigate(
+                                                    this.fm_active_pane,
+                                                    target.clone(),
+                                                    true,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child(label),
+                                    )
+                            }))
                             .child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_color(p.text_primary)
-                                    .truncate()
-                                    .child(middle_truncate_path(&active_dir, 72)),
-                            ),
-                    )
+                                icon_btn("fm-edit-path", "search", false, p).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.fm_start_edit_path(window, cx);
+                                    }),
+                                ),
+                            )
+                            .into_any_element()
+                    })
                     .when_some(self.fm_clipboard.as_ref(), |el, clip| {
                         let tag = if clip.is_cut { "Move" } else { "Copy" };
                         let name = std::path::Path::new(&clip.path)
@@ -359,7 +423,8 @@ impl AzurchApp {
                         let mut out = Vec::with_capacity(range.len());
                         for ix in range {
                             let e = &pane.entries[ix];
-                            let selected = pane.selected_idx == Some(ix);
+                            let selected = pane.selected_idx == Some(ix)
+                                || pane.selected_set.contains(&ix);
                             let icon_name = icon_for_name_ext(e.is_dir, &e.extension);
                             let size_str = if e.is_dir {
                                 "—".to_string()
@@ -387,11 +452,42 @@ impl AzurchApp {
                                             .hover(|s| s.bg(p.bg_elevated))
                                     })
                                     .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                                        this.fm_select(pane_idx, ix, cx);
+                                        let mods = ev.modifiers();
+                                        this.fm_select_with_modifiers(
+                                            pane_idx,
+                                            ix,
+                                            mods.control,
+                                            mods.shift,
+                                            cx,
+                                        );
                                         if ev.click_count() >= 2 {
                                             this.fm_open_entry(pane_idx, ix, cx);
                                         }
                                     }))
+                                    .on_mouse_down(
+                                        MouseButton::Right,
+                                        cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                            this.fm_active_pane = pane_idx;
+                                            if !this.fm_panes[pane_idx].selected_set.contains(&ix) {
+                                                this.fm_select(pane_idx, ix, cx);
+                                            }
+                                            if let Some(entry) =
+                                                this.fm_panes[pane_idx].entries.get(ix)
+                                            {
+                                                this.context_menu =
+                                                    Some(crate::state::ContextMenuState {
+                                                        x: f32::from(ev.position.x),
+                                                        y: f32::from(ev.position.y),
+                                                        path: entry.full_path.clone(),
+                                                        name: entry.name.clone(),
+                                                        parent_path: entry.parent_path.clone(),
+                                                        is_dir: entry.is_dir,
+                                                        from_fm: true,
+                                                    });
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
                                     .child(
                                         div().w(px(24.0)).flex().items_center().child(d2_icon(
                                             icon_name,

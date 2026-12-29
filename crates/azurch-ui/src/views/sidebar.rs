@@ -24,10 +24,14 @@ impl AzurchApp {
             (Page::Settings, "settings", "Settings", None),
         ];
 
+        let sidebar_w = self.sidebar_anim.value;
+        let compact = sidebar_w < 100.0;
+
         v_flex()
-            .w(px(168.0))
+            .w(px(sidebar_w))
             .h_full()
             .justify_between()
+            .overflow_hidden()
             .bg(p.bg_surface)
             .border_r_1()
             .border_color(p.border_subtle)
@@ -80,32 +84,36 @@ impl AzurchApp {
                                         14.0,
                                         if active { p.accent } else { p.text_secondary },
                                     ))
-                                    .child(
-                                        div()
-                                            .text_xs()
-                                            .font_weight(if active {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(fg)
-                                            .child(title),
-                                    ),
+                                    .when(!compact, |el| {
+                                        el.child(
+                                            div()
+                                                .text_xs()
+                                                .font_weight(if active {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(fg)
+                                                .child(title),
+                                        )
+                                    }),
                             )
-                            .when_some(badge_count, |el, count| {
-                                el.child(
-                                    div()
-                                        .font_family(MONO_FONT)
-                                        .text_xs()
-                                        .text_right()
-                                        .text_color(p.text_muted)
-                                        .child(count.to_string()),
-                                )
+                            .when(!compact, |el| {
+                                el.when_some(badge_count, |el, count| {
+                                    el.child(
+                                        div()
+                                            .font_family(MONO_FONT)
+                                            .text_xs()
+                                            .text_right()
+                                            .text_color(p.text_muted)
+                                            .child(count.to_string()),
+                                    )
+                                })
                             })
                     },
                 )),
             )
-            .when(!self.drive_stats.is_empty(), |el| {
+            .when(!compact && !self.drive_stats.is_empty(), |el| {
                 el.child(
                     v_flex()
                         .pt_2()

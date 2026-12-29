@@ -114,23 +114,93 @@ impl AzurchApp {
         .detach();
     }
 
+    pub(crate) fn select_with_modifiers(
+        &mut self,
+        idx: usize,
+        ctrl: bool,
+        shift: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if idx >= self.results.len() {
+            return;
+        }
+        if shift && let Some(anchor) = self.selection_anchor {
+            let (lo, hi) = if anchor <= idx {
+                (anchor, idx)
+            } else {
+                (idx, anchor)
+            };
+            self.selected_set.clear();
+            for i in lo..=hi {
+                self.selected_set.insert(i);
+            }
+            self.select_index_inner(idx, false, cx);
+        } else if ctrl {
+            if !self.selected_set.remove(&idx) {
+                self.selected_set.insert(idx);
+            }
+            self.selection_anchor = Some(idx);
+            self.select_index_inner(idx, false, cx);
+        } else {
+            self.select_index(idx, cx);
+        }
+    }
+
+    pub(crate) fn select_all_results(&mut self, cx: &mut Context<Self>) {
+        self.selected_set.clear();
+        for i in 0..self.results.len() {
+            self.selected_set.insert(i);
+        }
+        if !self.results.is_empty() && self.selected_idx.is_none() {
+            self.selected_idx = Some(0);
+        }
+        cx.notify();
+    }
+
     pub(crate) fn select_index(&mut self, idx: usize, cx: &mut Context<Self>) {
+        self.selected_set.clear();
+        self.selected_set.insert(idx);
+        self.selection_anchor = Some(idx);
+        self.select_index_inner(idx, true, cx);
+    }
+
+    fn select_index_inner(&mut self, idx: usize, _reset: bool, cx: &mut Context<Self>) {
         if idx >= self.results.len() {
             return;
         }
         self.selected_idx = Some(idx);
         self.preview_sha256 = None;
         self.preview_locks = None;
+        self.preview_dir_size = None;
+        self.confirm_kill_pid = None;
         self.preview_gen = self.preview_gen.wrapping_add(1);
+        self.dir_size_gen = self.dir_size_gen.wrapping_add(1);
         self.hash_gen.fetch_add(1, Ordering::Relaxed);
         self.locks_gen = self.locks_gen.wrapping_add(1);
         let request_gen = self.preview_gen;
+        let dsize_gen = self.dir_size_gen;
         self.list_scroll.scroll_to_item(idx, ScrollStrategy::Top);
 
         if self.settings.show_preview || self.quick_look_open {
             let entry = &self.results[idx].entry;
             if entry.is_dir {
                 self.preview_text = Some("Directory".into());
+                let dir_path = entry.full_path.clone();
+                cx.spawn(async move |this, cx| {
+                    let bytes = cx
+                        .background_executor()
+                        .spawn(async move {
+                            azurch_core::file_ops::dir_size(std::path::Path::new(&dir_path))
+                        })
+                        .await;
+                    let _ = this.update(cx, |app, cx| {
+                        if app.dir_size_gen == dsize_gen {
+                            app.preview_dir_size = Some(bytes);
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
             } else if is_image_ext(&entry.extension) {
                 self.preview_text = None;
             } else {
@@ -152,6 +222,26 @@ impl AzurchApp {
             }
         }
         cx.notify();
+    }
+
+    pub(crate) fn kill_locking_process(&mut self, pid: u32, name: String, cx: &mut Context<Self>) {
+        self.confirm_kill_pid = None;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { azurch_win32::terminate_process(pid) })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(()) => {
+                    app.show_toast(format!("Ended {name} (PID {pid})"), false, cx);
+                    app.check_selected_locks(cx);
+                }
+                Err(e) => {
+                    app.show_toast(format!("Failed to end PID {pid}: {e}"), true, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// On-demand SHA-256 hashing running strictly off the UI thread, capped at

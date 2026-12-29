@@ -1,13 +1,13 @@
 use crate::settings::AzurchSettings;
 use crate::state::{
-    DriveStat, FileClipboard, FileOpModalKind, FmPane, Page, ResultRow, SearchTab, ToastMessage,
-    ViewMode,
+    ContextMenuState, DriveStat, FileClipboard, FileOpModalKind, FmPane, Page, ResultRow,
+    SearchTab, ToastMessage, ViewMode,
 };
 use crate::theme::{AzurchPalette, PanelAnimator, UI_FONT};
 use azurch_core::content_search::ContentMatch;
 use azurch_core::query::{FilterPreset, SortColumn, SortDirection};
 use azurch_core::AzurchEngine;
-use azurch_win32::{HotkeyAction, LockingProcess};
+use azurch_win32::{HotkeyAction, LockingProcess, TrayAction};
 use crossbeam_channel::Receiver;
 use gpui_kit::component::{
     h_flex,
@@ -16,6 +16,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::collections::BTreeSet;
 use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
@@ -30,6 +31,8 @@ pub struct AzurchApp {
     pub(crate) search_input: Entity<InputState>,
     pub(crate) excl_input: Entity<InputState>,
     pub(crate) fm_modal_input: Entity<InputState>,
+    pub(crate) fm_path_input: Entity<InputState>,
+    pub(crate) fm_editing_path: bool,
     pub(crate) raw_query: String,
     pub(crate) preset: FilterPreset,
     pub(crate) folder_scope: Option<String>,
@@ -39,8 +42,18 @@ pub struct AzurchApp {
     pub(crate) fm_dual_pane: bool,
     pub(crate) fm_clipboard: Option<FileClipboard>,
     pub(crate) fm_modal: Option<FileOpModalKind>,
+    pub(crate) context_menu: Option<ContextMenuState>,
+    pub(crate) confirm_kill_pid: Option<(u32, String)>,
     pub(crate) drive_stats: Vec<DriveStat>,
     pub(crate) toast: Option<ToastMessage>,
+    pub(crate) toast_anim: PanelAnimator,
+    pub(crate) sidebar_anim: PanelAnimator,
+    pub(crate) quick_look_anim: PanelAnimator,
+    pub(crate) suggest_anim: PanelAnimator,
+    pub(crate) selected_set: BTreeSet<usize>,
+    pub(crate) selection_anchor: Option<usize>,
+    pub(crate) preview_dir_size: Option<u64>,
+    pub(crate) dir_size_gen: u64,
     pub(crate) sort_col: SortColumn,
     pub(crate) sort_dir: SortDirection,
     pub(crate) show_suggest: bool,
@@ -73,6 +86,7 @@ pub struct AzurchApp {
     pub(crate) status_note: String,
     pub(crate) list_scroll: UniformListScrollHandle,
     pub(crate) hotkey_rx: Receiver<HotkeyAction>,
+    pub(crate) tray_rx: Receiver<TrayAction>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -81,10 +95,15 @@ impl AzurchApp {
         engine: Arc<AzurchEngine>,
         settings: AzurchSettings,
         hotkey_rx: Receiver<HotkeyAction>,
+        tray_rx: Receiver<TrayAction>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let palette = AzurchPalette::for_theme(settings.theme);
+        let palette = AzurchPalette::for_theme_with(
+            settings.theme,
+            settings.backdrop,
+            settings.use_system_accent,
+        );
         window.set_rem_size(px(16.0 * (settings.ui_scale as f32 / 100.0)));
 
         let search_input = cx.new(|cx| {
@@ -129,6 +148,23 @@ impl AzurchApp {
             },
         );
 
+        let fm_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter path..."));
+        let fm_path_sub = cx.subscribe_in(
+            &fm_path_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    let target = this.fm_path_input.read(cx).value().trim().to_string();
+                    this.fm_editing_path = false;
+                    if !target.is_empty() {
+                        this.fm_navigate(this.fm_active_pane, target, true, cx);
+                    } else {
+                        cx.notify();
+                    }
+                }
+            },
+        );
+
         let roots = azurch_core::file_ops::list_available_roots();
         let drive_stats: Vec<DriveStat> = roots
             .iter()
@@ -157,6 +193,11 @@ impl AzurchApp {
         } else {
             0.0
         };
+        let initial_sidebar_w = if settings.sidebar_collapsed {
+            48.0
+        } else {
+            168.0
+        };
         let startup_enabled = azurch_win32::is_startup_enabled();
 
         let mut app = Self {
@@ -170,6 +211,8 @@ impl AzurchApp {
             search_input,
             excl_input,
             fm_modal_input,
+            fm_path_input,
+            fm_editing_path: false,
             raw_query: String::new(),
             preset: FilterPreset::All,
             folder_scope: None,
@@ -179,8 +222,18 @@ impl AzurchApp {
             fm_dual_pane: false,
             fm_clipboard: None,
             fm_modal: None,
+            context_menu: None,
+            confirm_kill_pid: None,
             drive_stats,
             toast: None,
+            toast_anim: PanelAnimator::new(0.0),
+            sidebar_anim: PanelAnimator::new(initial_sidebar_w),
+            quick_look_anim: PanelAnimator::new(0.0),
+            suggest_anim: PanelAnimator::new(0.0),
+            selected_set: BTreeSet::new(),
+            selection_anchor: None,
+            preview_dir_size: None,
+            dir_size_gen: 0,
             sort_col: SortColumn::Relevance,
             sort_dir: SortDirection::Desc,
             show_suggest: false,
@@ -213,7 +266,8 @@ impl AzurchApp {
             status_note: "Indexing...".to_string(),
             list_scroll: UniformListScrollHandle::new(),
             hotkey_rx,
-            _subscriptions: vec![sub, excl_sub, fm_modal_sub],
+            tray_rx,
+            _subscriptions: vec![sub, excl_sub, fm_modal_sub, fm_path_sub],
         };
 
         app.run_search(true, cx);
@@ -225,7 +279,12 @@ impl AzurchApp {
 
 impl Render for AzurchApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.preview_anim.tick() {
+        if self.preview_anim.tick()
+            || self.sidebar_anim.tick()
+            || self.quick_look_anim.tick()
+            || self.suggest_anim.tick()
+            || self.toast_anim.tick()
+        {
             window.request_animation_frame();
         }
         let p = self.palette;
@@ -251,6 +310,10 @@ impl Render for AzurchApp {
                     if this.dragging_splitter {
                         this.dragging_splitter = false;
                         this.settings.save();
+                        cx.notify();
+                    }
+                    if this.context_menu.is_some() {
+                        this.context_menu = None;
                         cx.notify();
                     }
                 }),
@@ -292,18 +355,23 @@ impl Render for AzurchApp {
                     }),
             )
             .child(self.render_footer())
-            .when(self.quick_look_open, |el| {
+            .when(self.quick_look_open || self.quick_look_anim.value > 0.02, |el| {
                 el.child(self.render_quick_look_modal(cx))
             })
             .when(self.fm_modal.is_some(), |el| {
                 el.child(self.render_fm_modal(cx))
             })
+            .when(self.context_menu.is_some(), |el| {
+                el.child(self.render_context_menu(cx))
+            })
             .when_some(self.toast.as_ref(), |el, toast| {
+                let alpha = self.toast_anim.value.clamp(0.0, 1.0);
                 el.child(
                     div()
                         .absolute()
-                        .bottom(px(36.0))
+                        .bottom(px(28.0 + 8.0 * alpha))
                         .right(px(16.0))
+                        .opacity(alpha)
                         .px_3()
                         .py_2()
                         .rounded_sm()
