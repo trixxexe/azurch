@@ -10,10 +10,11 @@ pub enum HotkeyAction {
     ToggleWindow,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     ShowHide,
     RebuildIndex,
+    OpenFolder(String),
     Quit,
 }
 
@@ -541,13 +542,25 @@ mod imp {
         }
     }
 
+    const COPYDATA_OPEN_FOLDER: usize = 0x415A_0001;
+
     pub fn ensure_single_instance() -> bool {
+        ensure_single_instance_with_arg(None)
+    }
+
+    /// Ensures only one Azurch instance runs. If another instance is already running
+    /// and `open_folder` is provided, forwards the folder path via `WM_COPYDATA` to
+    /// the running instance's tray message window so it opens immediately in File Manager.
+    pub fn ensure_single_instance_with_arg(open_folder: Option<&str>) -> bool {
         let name = to_wide("Local\\AzurchSingleInstance_v1");
         unsafe {
             match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
                 Ok(handle) => {
                     if GetLastError() == ERROR_ALREADY_EXISTS {
                         let _ = CloseHandle(handle);
+                        if let Some(folder) = open_folder {
+                            send_folder_to_running_instance(folder);
+                        }
                         summon_azurch_window();
                         return false;
                     }
@@ -556,6 +569,31 @@ mod imp {
                     true
                 }
                 Err(_) => true,
+            }
+        }
+    }
+
+    fn send_folder_to_running_instance(folder: &str) {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COPYDATA};
+        let cls = to_wide("AzurchTrayMsgWindow");
+        unsafe {
+            if let Ok(hwnd) = FindWindowW(PCWSTR(cls.as_ptr()), PCWSTR::null())
+                && !hwnd.0.is_null()
+            {
+                let bytes = folder.as_bytes();
+                let cds = COPYDATASTRUCT {
+                    dwData: COPYDATA_OPEN_FOLDER,
+                    cbData: bytes.len() as u32,
+                    lpData: bytes.as_ptr().cast_mut().cast(),
+                };
+                let _ = SendMessageW(
+                    hwnd,
+                    WM_COPYDATA,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(&cds as *const COPYDATASTRUCT as isize)),
+                );
             }
         }
     }
@@ -613,6 +651,32 @@ mod imp {
             wparam: windows::Win32::Foundation::WPARAM,
             lparam: windows::Win32::Foundation::LPARAM,
         ) -> windows::Win32::Foundation::LRESULT {
+            use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+            use windows::Win32::UI::WindowsAndMessaging::WM_COPYDATA;
+
+            if msg == WM_COPYDATA && lparam.0 != 0 {
+                unsafe {
+                    let cds = &*(lparam.0 as *const COPYDATASTRUCT);
+                    if cds.dwData == COPYDATA_OPEN_FOLDER
+                        && !cds.lpData.is_null()
+                        && cds.cbData > 0
+                        && cds.cbData <= 32_768
+                    {
+                        let slice = std::slice::from_raw_parts(
+                            cds.lpData.cast::<u8>(),
+                            cds.cbData as usize,
+                        );
+                        if let Ok(path) = std::str::from_utf8(slice) {
+                            summon_azurch_window();
+                            if let Some(tx) = TRAY_TX.get() {
+                                let _ = tx.send(TrayAction::OpenFolder(path.to_string()));
+                            }
+                        }
+                        return windows::Win32::Foundation::LRESULT(1);
+                    }
+                }
+            }
+
             if msg == TRAY_MSG {
                 let ev = lparam.0 as u32;
                 if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
@@ -933,6 +997,10 @@ mod imp {
     pub fn summon_azurch_window() {}
 
     pub fn ensure_single_instance() -> bool {
+        true
+    }
+
+    pub fn ensure_single_instance_with_arg(_open_folder: Option<&str>) -> bool {
         true
     }
 

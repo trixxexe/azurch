@@ -77,3 +77,12 @@ begin
   Exec('taskkill.exe', '/F /IM azurch.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := '';
 end;
+
+function InitializeUninstall(): Boolean;
+var
+  ResultCode: Integer;
+begin
+  // Close any running tray instance cleanly before removing files
+  Exec('taskkill.exe', '/F /IM azurch.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Result := True;
+end;

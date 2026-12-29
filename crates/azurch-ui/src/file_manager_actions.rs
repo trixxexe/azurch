@@ -374,10 +374,28 @@ impl AzurchApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(kind, FileOpModalKind::BulkRename { .. }) {
+            self.fm_modal = Some(kind);
+            self.bulk_find_input
+                .update(cx, |s, cx| {
+                    s.set_value(String::new(), window, cx);
+                    s.focus(window, cx);
+                });
+            self.bulk_replace_input
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.bulk_prefix_input
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.bulk_suffix_input
+                .update(cx, |s, cx| s.set_value(String::new(), window, cx));
+            self.bulk_sequential = false;
+            cx.notify();
+            return;
+        }
         let initial = match &kind {
             FileOpModalKind::NewFolder => "New Folder".to_string(),
             FileOpModalKind::NewFile => "untitled.txt".to_string(),
             FileOpModalKind::Rename { orig_name, .. } => orig_name.clone(),
+            FileOpModalKind::BulkRename { .. } => String::new(),
         };
         self.fm_modal = Some(kind);
         self.fm_modal_input.update(cx, |s, cx| {
@@ -396,6 +414,62 @@ impl AzurchApp {
         let Some(kind) = self.fm_modal.take() else {
             return;
         };
+        if let FileOpModalKind::BulkRename { targets } = kind {
+            let find = self.bulk_find_input.read(cx).value().to_string();
+            let replace = self.bulk_replace_input.read(cx).value().to_string();
+            let prefix = self.bulk_prefix_input.read(cx).value().to_string();
+            let suffix = self.bulk_suffix_input.read(cx).value().to_string();
+            let seq = self.bulk_sequential;
+            let eng = Arc::clone(&self.engine);
+
+            cx.spawn(async move |this, cx| {
+                let res = cx
+                    .background_executor()
+                    .spawn(async move {
+                        let mut ok_count = 0usize;
+                        let mut undos = Vec::new();
+                        for (i, (full_path, orig_name)) in targets.iter().enumerate() {
+                            let new_name = crate::state::apply_bulk_rename_rule(
+                                orig_name,
+                                &find,
+                                &replace,
+                                &prefix,
+                                &suffix,
+                                seq.then_some(i + 1),
+                            );
+                            if new_name == *orig_name || new_name.trim().is_empty() {
+                                continue;
+                            }
+                            let old = PathBuf::from(full_path);
+                            if let Ok(renamed) = rename_entry(&old, &new_name) {
+                                eng.mark_path_deleted(&old);
+                                eng.upsert_single_path(&renamed);
+                                undos.push(UndoAction::Rename {
+                                    old_path: old.to_string_lossy().into_owned(),
+                                    new_path: renamed.to_string_lossy().into_owned(),
+                                });
+                                ok_count += 1;
+                            }
+                        }
+                        (ok_count, undos)
+                    })
+                    .await;
+                let _ = this.update(cx, |app, cx| {
+                    let (count, undos) = res;
+                    for u in undos {
+                        app.fm_undo_stack.push(u);
+                    }
+                    if app.fm_undo_stack.len() > 20 {
+                        let drop_n = app.fm_undo_stack.len() - 20;
+                        app.fm_undo_stack.drain(..drop_n);
+                    }
+                    app.show_toast(format!("Renamed {count} items"), false, cx);
+                    app.fm_refresh_all(cx);
+                });
+            })
+            .detach();
+            return;
+        }
         let input_val = self.fm_modal_input.read(cx).value().trim().to_string();
         if input_val.is_empty() {
             self.show_toast("Name cannot be empty", true, cx);
@@ -434,6 +508,9 @@ impl AzurchApp {
                                     new_path: renamed.to_string_lossy().into_owned(),
                                 }),
                             ))
+                        }
+                        FileOpModalKind::BulkRename { .. } => {
+                            Ok(("Renamed".to_string(), None))
                         }
                     }
                 })
@@ -603,6 +680,18 @@ impl AzurchApp {
 
     pub(crate) fn fm_open_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pane = &self.fm_panes[self.fm_active_pane];
+        if pane.selected_set.len() >= 2 {
+            let targets: Vec<(String, String)> = pane
+                .selected_set
+                .iter()
+                .filter_map(|&i| pane.entries.get(i))
+                .map(|e| (e.full_path.clone(), e.name.clone()))
+                .collect();
+            if targets.len() >= 2 {
+                self.fm_open_modal(FileOpModalKind::BulkRename { targets }, window, cx);
+                return;
+            }
+        }
         if let Some(entry) = pane.selected_idx.and_then(|i| pane.entries.get(i)) {
             let target_path = entry.full_path.clone();
             let orig_name = entry.name.clone();
@@ -615,5 +704,46 @@ impl AzurchApp {
                 cx,
             );
         }
+    }
+
+    pub(crate) fn fm_calc_folder_sizes(&mut self, cx: &mut Context<Self>) {
+        let pane_idx = self.fm_active_pane;
+        let pane = &self.fm_panes[pane_idx];
+        let req_gen = pane.load_gen;
+        let folders: Vec<(usize, String)> = pane
+            .entries
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| e.is_dir.then_some((i, e.full_path.clone())))
+            .collect();
+        if folders.is_empty() {
+            self.show_toast("No folders to measure", false, cx);
+            return;
+        }
+        self.show_toast(format!("Calculating {} folder sizes...", folders.len()), false, cx);
+        cx.spawn(async move |this, cx| {
+            let sizes: Vec<(usize, u64)> = cx
+                .background_executor()
+                .spawn(async move {
+                    folders
+                        .into_iter()
+                        .map(|(i, p)| (i, azurch_core::file_ops::dir_size(Path::new(&p))))
+                        .collect()
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let pane = &mut app.fm_panes[pane_idx];
+                if pane.load_gen != req_gen {
+                    return;
+                }
+                for (i, sz) in sizes {
+                    if let Some(entry) = pane.entries.get_mut(i) {
+                        entry.size = sz;
+                    }
+                }
+                app.show_toast("Folder sizes updated", false, cx);
+            });
+        })
+        .detach();
     }
 }

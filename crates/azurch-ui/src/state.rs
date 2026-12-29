@@ -27,6 +27,45 @@ pub enum FileOpModalKind {
         target_path: String,
         orig_name: String,
     },
+    BulkRename {
+        targets: Vec<(String, String)>, // (full_path, orig_name)
+    },
+}
+
+/// Computes the renamed filename for a Bulk Rename rule.
+pub fn apply_bulk_rename_rule(
+    orig: &str,
+    find: &str,
+    replace: &str,
+    prefix: &str,
+    suffix: &str,
+    seq_idx: Option<usize>,
+) -> String {
+    let p = std::path::Path::new(orig);
+    let stem = p
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| orig.to_string());
+    let ext = p.extension().map(|e| e.to_string_lossy().into_owned());
+
+    let mut new_stem = if !find.is_empty() {
+        stem.replace(find, replace)
+    } else {
+        stem
+    };
+    if !prefix.is_empty() {
+        new_stem = format!("{prefix}{new_stem}");
+    }
+    if !suffix.is_empty() {
+        new_stem.push_str(suffix);
+    }
+    if let Some(n) = seq_idx {
+        new_stem = format!("{new_stem}_{n:02}");
+    }
+    match ext {
+        Some(e) if !e.is_empty() => format!("{new_stem}.{e}"),
+        _ => new_stem,
+    }
 }
 
 #[derive(Debug, Clone)]

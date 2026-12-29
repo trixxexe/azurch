@@ -57,14 +57,14 @@ fn main() {
         )
         .init();
 
-    if !azurch_win32::ensure_single_instance() {
-        return;
-    }
-
     let initial_folder_arg: Option<String> = std::env::args().nth(1).and_then(|arg| {
         let p = PathBuf::from(&arg);
         p.exists().then_some(arg)
     });
+
+    if !azurch_win32::ensure_single_instance_with_arg(initial_folder_arg.as_deref()) {
+        return;
+    }
 
     let loaded_settings = AzurchSettings::load();
     let custom_roots: Vec<PathBuf> = loaded_settings

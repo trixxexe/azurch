@@ -178,6 +178,9 @@ impl AzurchApp {
                                 azurch_win32::TrayAction::RebuildIndex => {
                                     app.rebuild_index_now(cx);
                                 }
+                                azurch_win32::TrayAction::OpenFolder(dir) => {
+                                    app.browse_folder_in_fm(dir, cx);
+                                }
                                 azurch_win32::TrayAction::Quit => {
                                     cx.quit();
                                     return;

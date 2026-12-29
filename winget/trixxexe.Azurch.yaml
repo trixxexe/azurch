@@ -1,0 +1,25 @@
+# yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
+PackageIdentifier: trixxexe.Azurch
+PackageVersion: 0.1.0
+Publisher: trixxexe
+PublisherUrl: https://github.com/trixxexe
+PackageName: Azurch
+PackageUrl: https://github.com/trixxexe/azurch
+License: MIT OR Apache-2.0
+ShortDescription: Fast, native Windows file searcher and dual-pane file manager written in Rust with GPUI Kit.
+Tags:
+  - file-search
+  - file-manager
+  - ntfs
+  - rust
+  - gpui
+InstallerType: inno
+InstallerSwitches:
+  Silent: /VERYSILENT /SUPPRESSMSGBOXES /NORESTART
+  SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
+Installers:
+  - Architecture: x64
+    InstallerUrl: https://github.com/trixxexe/azurch/releases/download/v0.1.0/Azurch-Setup-x64.exe
+    InstallerSha256: REPLACE_WITH_SHA256
+ManifestType: singleton
+ManifestVersion: 1.6.0

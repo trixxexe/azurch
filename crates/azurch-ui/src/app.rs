@@ -32,6 +32,11 @@ pub struct AzurchApp {
     pub(crate) excl_input: Entity<InputState>,
     pub(crate) fm_modal_input: Entity<InputState>,
     pub(crate) fm_path_input: Entity<InputState>,
+    pub(crate) bulk_find_input: Entity<InputState>,
+    pub(crate) bulk_replace_input: Entity<InputState>,
+    pub(crate) bulk_prefix_input: Entity<InputState>,
+    pub(crate) bulk_suffix_input: Entity<InputState>,
+    pub(crate) bulk_sequential: bool,
     pub(crate) fm_editing_path: bool,
     pub(crate) raw_query: String,
     pub(crate) preset: FilterPreset,
@@ -159,6 +164,10 @@ impl AzurchApp {
         );
 
         let fm_path_input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter path..."));
+        let bulk_find_input = cx.new(|cx| InputState::new(window, cx).placeholder("Find..."));
+        let bulk_replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace..."));
+        let bulk_prefix_input = cx.new(|cx| InputState::new(window, cx).placeholder("Prefix..."));
+        let bulk_suffix_input = cx.new(|cx| InputState::new(window, cx).placeholder("Suffix..."));
         let fm_path_sub = cx.subscribe_in(
             &fm_path_input,
             window,
@@ -241,6 +250,11 @@ impl AzurchApp {
             excl_input,
             fm_modal_input,
             fm_path_input,
+            bulk_find_input,
+            bulk_replace_input,
+            bulk_prefix_input,
+            bulk_suffix_input,
+            bulk_sequential: false,
             fm_editing_path: false,
             raw_query: String::new(),
             preset: FilterPreset::All,

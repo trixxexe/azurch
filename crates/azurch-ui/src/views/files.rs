@@ -91,6 +91,12 @@ impl AzurchApp {
                             .gap_1()
                             .items_center()
                             .child(
+                                toolbar_btn("fm-sizes", "hard-drive", "Sizes", false, false, p)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.fm_calc_folder_sizes(cx);
+                                    })),
+                            )
+                            .child(
                                 toolbar_btn(
                                     "fm-hidden",
                                     if show_hidden { "eye" } else { "eye-off" },
@@ -434,7 +440,7 @@ impl AzurchApp {
                             let selected = pane.selected_idx == Some(ix)
                                 || pane.selected_set.contains(&ix);
                             let icon_name = icon_for_name_ext(e.is_dir, &e.extension);
-                            let size_str = if e.is_dir {
+                            let size_str = if e.is_dir && e.size == 0 {
                                 "—".to_string()
                             } else {
                                 format_bytes(e.size)
@@ -594,11 +600,143 @@ impl AzurchApp {
 
     pub(crate) fn render_fm_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
+        if let Some(FileOpModalKind::BulkRename { ref targets }) = self.fm_modal {
+            let find = self.bulk_find_input.read(cx).value().to_string();
+            let replace = self.bulk_replace_input.read(cx).value().to_string();
+            let prefix = self.bulk_prefix_input.read(cx).value().to_string();
+            let suffix = self.bulk_suffix_input.read(cx).value().to_string();
+            let seq = self.bulk_sequential;
+            let count = targets.len();
+            let previews: Vec<(String, String)> = targets
+                .iter()
+                .take(8)
+                .enumerate()
+                .map(|(i, (_, orig))| {
+                    let next = crate::state::apply_bulk_rename_rule(
+                        orig,
+                        &find,
+                        &replace,
+                        &prefix,
+                        &suffix,
+                        seq.then_some(i + 1),
+                    );
+                    (orig.clone(), next)
+                })
+                .collect();
+
+            return div()
+                .id("fm-bulk-backdrop")
+                .absolute()
+                .inset_0()
+                .bg(p.backdrop)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| this.fm_close_modal(cx)))
+                .child(
+                    v_flex()
+                        .id("fm-bulk-card")
+                        .w(px(520.0))
+                        .p_4()
+                        .gap_3()
+                        .rounded_sm()
+                        .bg(p.bg_surface)
+                        .border_1()
+                        .border_color(p.border_subtle)
+                        .on_click(cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(p.text_primary)
+                                .child(format!("Bulk Rename ({count} items)")),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&self.bulk_find_input)))
+                                .child(div().flex_1().child(Input::new(&self.bulk_replace_input))),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .child(div().flex_1().child(Input::new(&self.bulk_prefix_input)))
+                                .child(div().flex_1().child(Input::new(&self.bulk_suffix_input))),
+                        )
+                        .child(
+                            toolbar_btn(
+                                "bulk-seq-toggle",
+                                "hash",
+                                if seq {
+                                    "Numbering: On (_01, _02...)"
+                                } else {
+                                    "Numbering: Off"
+                                },
+                                seq,
+                                false,
+                                p,
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.bulk_sequential = !this.bulk_sequential;
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            v_flex()
+                                .p_2()
+                                .gap_1()
+                                .rounded_sm()
+                                .bg(p.bg_base)
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .font_family(MONO_FONT)
+                                .text_xs()
+                                .children(previews.into_iter().map(|(before, after)| {
+                                    h_flex()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_color(p.text_muted)
+                                                .child(before),
+                                        )
+                                        .child(div().text_color(p.text_muted).child("→"))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .truncate()
+                                                .text_color(p.text_primary)
+                                                .child(after),
+                                        )
+                                })),
+                        )
+                        .child(
+                            h_flex()
+                                .gap_2()
+                                .justify_end()
+                                .child(
+                                    toolbar_btn("fm-bulk-cancel", "x", "Cancel", false, false, p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.fm_close_modal(cx);
+                                        })),
+                                )
+                                .child(
+                                    toolbar_btn("fm-bulk-ok", "pencil", "Rename All", true, true, p)
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.fm_submit_modal(cx);
+                                        })),
+                                ),
+                        ),
+                )
+                .into_any_element();
+        }
+
         let title = match self.fm_modal.as_ref() {
             Some(FileOpModalKind::NewFolder) => "New Folder",
             Some(FileOpModalKind::NewFile) => "New File",
             Some(FileOpModalKind::Rename { .. }) => "Rename",
-            None => "",
+            _ => "",
         };
 
         div()
@@ -651,6 +789,7 @@ impl AzurchApp {
                             ),
                     ),
             )
+            .into_any_element()
     }
 }
 

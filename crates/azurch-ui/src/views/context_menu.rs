@@ -280,6 +280,16 @@ impl AzurchApp {
                             cx.notify();
                         }
                     })))
+                    .when(menu.from_fm && menu.is_dir, |el| {
+                        el.child(
+                            item("ctx-sizes", "hard-drive", "Calculate Folder Sizes").on_click(
+                                cx.listener(move |this, _, _, cx| {
+                                    this.context_menu = None;
+                                    this.fm_calc_folder_sizes(cx);
+                                }),
+                            ),
+                        )
+                    })
                     .child(item("ctx-locks", "lock", "Check Locks").on_click(cx.listener(
                         move |this, _, _, cx| {
                             this.context_menu = None;
