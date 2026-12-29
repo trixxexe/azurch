@@ -64,7 +64,7 @@ impl AssetSource for AzurchAssets {
         if let Some(bytes) = load_bundled_icon(path) {
             return Ok(Some(Cow::Borrowed(bytes)));
         }
-        gpui_kit::assets::Assets.load(path)
+        Ok(gpui_kit::assets::Assets.load(path).ok().flatten())
     }
 
     fn list(&self, path: &str) -> Result<Vec<SharedString>> {

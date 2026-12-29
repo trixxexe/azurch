@@ -10,7 +10,9 @@ impl AzurchApp {
     pub(crate) fn render_settings_page(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let scales = [80u32, 90, 100, 110, 125, 140];
-        let (active_count, mem_bytes, volumes) = self.engine.stats();
+        let active_count = self.cached_active_count;
+        let mem_bytes = self.cached_mem_bytes;
+        let volumes = self.cached_volumes.clone();
         let cfg_path = middle_truncate_path(&AzurchSettings::config_path().display().to_string(), 72);
 
         div()

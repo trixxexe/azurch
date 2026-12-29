@@ -224,7 +224,9 @@ impl AzurchApp {
 
     pub(crate) fn render_footer(&self) -> impl IntoElement {
         let p = self.palette;
-        let (active_count, mem_bytes, volumes) = self.engine.stats();
+        let active_count = self.cached_active_count;
+        let mem_bytes = self.cached_mem_bytes;
+        let volumes = &self.cached_volumes;
         let vol_summary: String = volumes
             .iter()
             .map(|v| {

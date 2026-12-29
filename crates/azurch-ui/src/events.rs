@@ -92,63 +92,90 @@ impl AzurchApp {
 
     pub(crate) fn spawn_event_poller(&self, window: &Window, cx: &mut Context<Self>) {
         let win_handle = window.window_handle();
-        cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(100))
-                .await;
-            let keep_going = this
-                .update(cx, |app, cx| {
-                    let mut refresh = false;
-                    while let Ok(ev) = app.engine.event_rx.try_recv() {
-                        match ev {
-                            IndexEvent::ScanStarted { root } => {
-                                app.indexing_active = true;
-                                app.status_note = format!("Scanning {root}...");
-                                refresh = true;
-                            }
-                            IndexEvent::ScanProgress { root, count } => {
-                                app.indexing_active = true;
-                                app.status_note = format!("Indexing {root}: {count} items");
-                                refresh = true;
-                            }
-                            IndexEvent::ScanFinished {
-                                count,
-                                elapsed_ms,
-                                is_ntfs,
-                                ..
-                            } => {
-                                app.indexing_active = false;
-                                let mode = if is_ntfs { "NTFS USN" } else { "FS Watch" };
-                                app.status_note =
-                                    format!("{mode}  {count} indexed in {elapsed_ms} ms");
-                                refresh = true;
-                            }
-                            IndexEvent::LiveChange => refresh = true,
-                            IndexEvent::Error(e) => {
-                                app.status_note = format!("Error: {e}");
-                                refresh = true;
+        cx.spawn(async move |this, cx| {
+            let mut ticks_since_live_search = 0u32;
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                let keep_going = this
+                    .update(cx, |app, cx| {
+                        let mut ui_dirty = false;
+                        let mut need_search = false;
+                        let mut saw_live = false;
+
+                        while let Ok(ev) = app.engine.event_rx.try_recv() {
+                            match ev {
+                                IndexEvent::ScanStarted { root } => {
+                                    app.indexing_active = true;
+                                    app.status_note = format!("Scanning {root}...");
+                                    ui_dirty = true;
+                                }
+                                IndexEvent::ScanProgress { root, count } => {
+                                    app.indexing_active = true;
+                                    app.status_note = format!("Indexing {root}: {count} items");
+                                    ui_dirty = true;
+                                }
+                                IndexEvent::ScanFinished {
+                                    count,
+                                    elapsed_ms,
+                                    is_ntfs,
+                                    ..
+                                } => {
+                                    app.indexing_active = false;
+                                    let mode = if is_ntfs { "NTFS USN" } else { "FS Watch" };
+                                    app.status_note =
+                                        format!("{mode}  {count} indexed in {elapsed_ms} ms");
+                                    need_search = true;
+                                    ui_dirty = true;
+                                }
+                                IndexEvent::LiveChange => {
+                                    saw_live = true;
+                                }
+                                IndexEvent::Error(e) => {
+                                    app.status_note = format!("Error: {e}");
+                                    ui_dirty = true;
+                                }
                             }
                         }
-                    }
 
-                    let mut summoned = false;
-                    while app.hotkey_rx.try_recv().is_ok() {
-                        summoned = true;
-                    }
-                    if summoned {
-                        let _ = win_handle.update(cx, |_, window, cx| {
-                            app.search_input.update(cx, |s, cx| s.focus(window, cx));
-                        });
-                    }
+                        if let Some((active, mem, vols)) = app.engine.try_stats()
+                            && (active != app.cached_active_count
+                                || mem != app.cached_mem_bytes
+                                || vols.len() != app.cached_volumes.len())
+                        {
+                            app.cached_active_count = active;
+                            app.cached_mem_bytes = mem;
+                            app.cached_volumes = vols;
+                            ui_dirty = true;
+                        }
 
-                    if refresh {
-                        app.run_search(false, cx);
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-            if !keep_going {
-                break;
+                        ticks_since_live_search = ticks_since_live_search.saturating_add(1);
+                        if saw_live && (!app.indexing_active || ticks_since_live_search >= 8) {
+                            need_search = true;
+                        }
+
+                        let mut summoned = false;
+                        while app.hotkey_rx.try_recv().is_ok() {
+                            summoned = true;
+                        }
+                        if summoned {
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                app.search_input.update(cx, |s, cx| s.focus(window, cx));
+                            });
+                        }
+
+                        if need_search {
+                            ticks_since_live_search = 0;
+                            app.run_search(false, cx);
+                        } else if ui_dirty {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !keep_going {
+                    break;
+                }
             }
         })
         .detach();

@@ -238,21 +238,26 @@ mod imp {
     }
 
     pub fn set_window_dark_mode(dark: bool) {
-        const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
-        let title = to_wide("Azurch");
-        unsafe {
-            if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
-                && !hwnd.0.is_null()
-            {
-                let value: i32 = if dark { 1 } else { 0 };
-                let _ = DwmSetWindowAttribute(
-                    hwnd,
-                    DWMWA_USE_IMMERSIVE_DARK_MODE,
-                    (&value as *const i32).cast(),
-                    std::mem::size_of::<i32>() as u32,
-                );
-            }
-        }
+        std::thread::Builder::new()
+            .name("azurch-dwm".to_string())
+            .spawn(move || {
+                const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+                let title = to_wide("Azurch");
+                unsafe {
+                    if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
+                        && !hwnd.0.is_null()
+                    {
+                        let value: i32 = if dark { 1 } else { 0 };
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_USE_IMMERSIVE_DARK_MODE,
+                            (&value as *const i32).cast(),
+                            std::mem::size_of::<i32>() as u32,
+                        );
+                    }
+                }
+            })
+            .ok();
     }
 
     pub fn summon_azurch_window() {
@@ -272,7 +277,7 @@ mod imp {
     }
 
     pub fn ensure_single_instance() -> bool {
-        let name = to_wide("Global\\AzurchSingleInstance_v1");
+        let name = to_wide("Local\\AzurchSingleInstance_v1");
         unsafe {
             match CreateMutexW(None, false, PCWSTR(name.as_ptr())) {
                 Ok(handle) => {

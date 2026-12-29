@@ -24,7 +24,31 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use theme::AzurchPalette;
 
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Some(dir) = dirs::data_local_dir().or_else(dirs::cache_dir) {
+            let log_dir = dir.join("Azurch");
+            let _ = std::fs::create_dir_all(&log_dir);
+            let log_path = log_dir.join("crash.log");
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(log_path)
+            {
+                use std::io::Write;
+                let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+                let bt = std::backtrace::Backtrace::force_capture();
+                let _ = writeln!(f, "[{ts}] PANIC: {info}\n{bt}\n---");
+            }
+        }
+        default_hook(info);
+    }));
+}
+
 fn main() {
+    install_panic_hook();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

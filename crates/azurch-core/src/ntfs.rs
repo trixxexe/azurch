@@ -301,6 +301,9 @@ mod imp {
 
             // First 8 bytes of output buffer is the next StartFileReferenceNumber
             let next_frn = u64::from_le_bytes(buffer[0..8].try_into().unwrap());
+            if next_frn == enum_data.StartFileReferenceNumber && !records.is_empty() {
+                break;
+            }
             enum_data.StartFileReferenceNumber = next_frn;
 
             let valid_buf = &buffer[..returned_len];

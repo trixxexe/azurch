@@ -456,27 +456,44 @@ pub fn execute_query_sorted(
     let entries = &index.entries;
 
     if query.or_groups.is_empty()
-        && query.preset == FilterPreset::All
-        && query.exclusions.is_empty()
         && query.content_query.is_none()
         && sort_col == SortColumn::Relevance
     {
         let mut hits = Vec::with_capacity(limit.min(entries.len()));
+        let mut matched = 0usize;
+        let count_all = query.exclusions.is_empty() && query.preset == FilterPreset::All;
         for (idx, entry) in entries.iter().enumerate() {
             if entry.flags.is_deleted() {
                 continue;
             }
-            hits.push(SearchHit {
-                id: FileId(idx as u32),
-                score: 0,
-                match_ranges: Vec::new(),
-            });
-            if hits.len() >= limit {
+            let id = FileId(idx as u32);
+            if !count_all {
+                let ext = index.entry_ext(entry);
+                if !matches_preset(query.preset, entry, ext) {
+                    continue;
+                }
+                if index.is_excluded(id, &query.exclusions) {
+                    continue;
+                }
+            }
+            matched += 1;
+            if hits.len() < limit {
+                hits.push(SearchHit {
+                    id,
+                    score: 0,
+                    match_ranges: Vec::new(),
+                });
+            } else if count_all {
+                break;
+            }
+            // Cap full scan when returning unfiltered default view on huge volumes.
+            if !count_all && hits.len() >= limit && idx >= limit.saturating_mul(4) {
+                matched = index.active_count;
                 break;
             }
         }
         return SearchResponse {
-            total_matched: index.active_count,
+            total_matched: if count_all { index.active_count } else { matched },
             hits,
             elapsed_us: start.elapsed().as_micros() as u64,
             content_query: query.content_query.clone(),

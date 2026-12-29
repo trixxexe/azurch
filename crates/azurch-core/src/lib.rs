@@ -18,6 +18,9 @@ use tracing::info;
 #[cfg(windows)]
 use tracing::warn;
 
+/// `(score, resolved_entry, match_ranges)` returned by [`AzurchEngine::search_and_resolve`].
+pub type ResolvedHit = (i32, ResolvedEntry, Vec<(usize, usize)>);
+
 /// High-level Azurch search & indexing engine.
 pub struct AzurchEngine {
     pub index: Arc<RwLock<FileIndex>>,
@@ -396,6 +399,48 @@ impl AzurchEngine {
             guard.estimated_memory_bytes(),
             guard.volumes.clone(),
         )
+    }
+
+    /// Non-blocking stats lookup for UI rendering; returns `None` while a write lock is held.
+    pub fn try_stats(&self) -> Option<(usize, usize, Vec<index::VolumeInfo>)> {
+        let guard = self.index.try_read()?;
+        Some((
+            guard.active_count,
+            guard.estimated_memory_bytes(),
+            guard.volumes.clone(),
+        ))
+    }
+
+    /// Runs a search and resolves hits under a single read lock (intended for background threads).
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_and_resolve(
+        &self,
+        raw_query: &str,
+        preset: FilterPreset,
+        case_sensitive: bool,
+        limit: usize,
+        sort_col: query::SortColumn,
+        sort_dir: query::SortDirection,
+        exclusions: Vec<String>,
+    ) -> (SearchResponse, Vec<ResolvedHit>) {
+        let parsed = ParsedQuery::parse_with_exclusions(
+            raw_query,
+            preset,
+            case_sensitive,
+            exclusions,
+        );
+        let guard = self.index.read();
+        let resp = query::execute_query_sorted(&guard, &parsed, limit, sort_col, sort_dir);
+        let resolved = resp
+            .hits
+            .iter()
+            .filter_map(|h| {
+                guard
+                    .resolve(h.id)
+                    .map(|entry| (h.score, entry, h.match_ranges.clone()))
+            })
+            .collect();
+        (resp, resolved)
     }
 }
 
