@@ -4,6 +4,7 @@ use crate::settings::{AzurchSettings, RowDensity, ThemeKind};
 use crate::theme::{format_bytes, middle_truncate_path, MONO_FONT};
 use crate::widgets::{section_label, seg_btn, toolbar_btn};
 use gpui_kit::component::{h_flex, input::Input, v_flex};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 impl AzurchApp {
@@ -347,8 +348,137 @@ impl AzurchApp {
                                             this.status_note = "History cleared".to_string();
                                             cx.notify();
                                         })),
+                                    )
+                                    .when(!self.is_elevated, |el| {
+                                        el.child(
+                                            toolbar_btn(
+                                                "cfg-relaunch-admin",
+                                                "power",
+                                                "Relaunch as Admin",
+                                                false,
+                                                true,
+                                                p,
+                                            )
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                if azurch_win32::relaunch_as_admin().is_ok() {
+                                                    cx.quit();
+                                                } else {
+                                                    this.show_toast(
+                                                        "Elevation cancelled",
+                                                        true,
+                                                        cx,
+                                                    );
+                                                }
+                                            })),
+                                        )
+                                    })
+                                    .child(
+                                        toolbar_btn(
+                                            "cfg-check-update",
+                                            "refresh-cw",
+                                            if self.update_checking {
+                                                "Checking..."
+                                            } else {
+                                                "Check for Updates"
+                                            },
+                                            false,
+                                            false,
+                                            p,
+                                        )
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            if this.update_checking {
+                                                return;
+                                            }
+                                            this.update_checking = true;
+                                            this.update_status = Some("Checking GitHub Releases...".into());
+                                            cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                let res = cx
+                                                    .background_executor()
+                                                    .spawn(async move {
+                                                        azurch_win32::check_latest_github_release(
+                                                            "trixxexe/azurch",
+                                                        )
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |app, cx| {
+                                                    app.update_checking = false;
+                                                    match res {
+                                                        Ok(Some((tag, url))) => {
+                                                            let cur = format!(
+                                                                "v{}",
+                                                                env!("CARGO_PKG_VERSION")
+                                                            );
+                                                            if tag == cur {
+                                                                app.update_status = Some(format!(
+                                                                    "Up to date ({cur})"
+                                                                ));
+                                                                app.update_url = None;
+                                                            } else {
+                                                                app.update_status = Some(format!(
+                                                                    "Update available: {tag}"
+                                                                ));
+                                                                app.update_url = Some(url);
+                                                            }
+                                                        }
+                                                        Ok(None) => {
+                                                            app.update_status = Some(
+                                                                "No release info found".into(),
+                                                            );
+                                                        }
+                                                        Err(e) => {
+                                                            app.update_status = Some(format!(
+                                                                "Update check failed: {e}"
+                                                            ));
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
+                                        })),
+                                    )
+                                    .child(
+                                        toolbar_btn("cfg-quit", "x", "Quit Azurch", false, false, p)
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.quit();
+                                            })),
                                     ),
-                            ),
+                            )
+                            .when_some(self.update_status.as_ref(), |el, st| {
+                                let url_opt = self.update_url.clone();
+                                el.child(
+                                    h_flex()
+                                        .gap_2()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_color(if url_opt.is_some() {
+                                                    p.accent
+                                                } else {
+                                                    p.text_secondary
+                                                })
+                                                .child(st.clone()),
+                                        )
+                                        .when_some(url_opt, |el, url| {
+                                            el.child(
+                                                toolbar_btn(
+                                                    "cfg-open-release",
+                                                    "external-link",
+                                                    "Download",
+                                                    true,
+                                                    true,
+                                                    p,
+                                                )
+                                                .on_click(cx.listener(move |_, _, _, _| {
+                                                    let _ = azurch_win32::open_url(&url);
+                                                })),
+                                            )
+                                        }),
+                                )
+                            }),
                     ),
             )
     }

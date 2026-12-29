@@ -65,6 +65,10 @@ pub struct AzurchApp {
     pub(crate) show_suggest: bool,
     pub(crate) quick_look_open: bool,
     pub(crate) startup_enabled: bool,
+    pub(crate) is_elevated: bool,
+    pub(crate) update_status: Option<String>,
+    pub(crate) update_url: Option<String>,
+    pub(crate) update_checking: bool,
     pub(crate) results: Vec<ResultRow>,
     pub(crate) total_matched: usize,
     pub(crate) query_elapsed_us: u64,
@@ -223,6 +227,7 @@ impl AzurchApp {
             168.0
         };
         let startup_enabled = azurch_win32::is_startup_enabled();
+        let is_elevated = azurch_win32::is_elevated();
 
         let mut app = Self {
             engine,
@@ -269,6 +274,10 @@ impl AzurchApp {
             show_suggest: false,
             quick_look_open: false,
             startup_enabled,
+            is_elevated,
+            update_status: None,
+            update_url: None,
+            update_checking: false,
             results: Vec::new(),
             total_matched: 0,
             query_elapsed_us: 0,

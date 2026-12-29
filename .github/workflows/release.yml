@@ -21,18 +21,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build Windows release binary
         run: cargo build --release -p azurch-ui
-      - name: Generate SHA-256 checksum
+      - name: Package portable ZIP and SHA-256
         shell: pwsh
         run: |
-          $hash = (Get-FileHash target/release/azurch.exe -Algorithm SHA256).Hash.ToLower()
-          "$hash  azurch.exe" | Out-File -FilePath target/release/azurch.exe.sha256 -Encoding ascii -NoNewline
+          New-Item -ItemType Directory -Force -Path target/release-assets | Out-Null
+          Copy-Item target/release/azurch.exe target/release-assets/azurch.exe
+          Compress-Archive -Path target/release/azurch.exe,README.md -DestinationPath target/release-assets/azurch-portable-x64.zip -Force
+          $zipHash = (Get-FileHash target/release-assets/azurch-portable-x64.zip -Algorithm SHA256).Hash.ToLower()
+          "$zipHash  azurch-portable-x64.zip" | Out-File -FilePath target/release-assets/azurch-portable-x64.zip.sha256 -Encoding ascii -NoNewline
+          $exeHash = (Get-FileHash target/release-assets/azurch.exe -Algorithm SHA256).Hash.ToLower()
+          "$exeHash  azurch.exe" | Out-File -FilePath target/release-assets/azurch.exe.sha256 -Encoding ascii -NoNewline
+      - name: Build Inno Setup Installer (Azurch-Setup-x64.exe)
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          if ([string]::IsNullOrWhiteSpace($ver) -or $ver -eq "main") { $ver = "0.1.0" }
+          & $iscc "/DMyAppVersion=$ver" installer/azurch.iss
+          Copy-Item target/installer/Azurch-Setup-x64.exe target/release-assets/Azurch-Setup-x64.exe
+          $setupHash = (Get-FileHash target/release-assets/Azurch-Setup-x64.exe -Algorithm SHA256).Hash.ToLower()
+          "$setupHash  Azurch-Setup-x64.exe" | Out-File -FilePath target/release-assets/Azurch-Setup-x64.exe.sha256 -Encoding ascii -NoNewline
+      - name: Upload Release Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: azurch-windows-release
+          path: target/release-assets/*
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release create "${{ github.ref_name }}" `
-            target/release/azurch.exe `
-            target/release/azurch.exe.sha256 `
+            target/release-assets/Azurch-Setup-x64.exe `
+            target/release-assets/Azurch-Setup-x64.exe.sha256 `
+            target/release-assets/azurch-portable-x64.zip `
+            target/release-assets/azurch-portable-x64.zip.sha256 `
+            target/release-assets/azurch.exe `
+            target/release-assets/azurch.exe.sha256 `
             --title "Azurch ${{ github.ref_name }}" `
             --generate-notes

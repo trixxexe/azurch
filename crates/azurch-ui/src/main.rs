@@ -61,6 +61,11 @@ fn main() {
         return;
     }
 
+    let initial_folder_arg: Option<String> = std::env::args().nth(1).and_then(|arg| {
+        let p = PathBuf::from(&arg);
+        p.exists().then_some(arg)
+    });
+
     let loaded_settings = AzurchSettings::load();
     let custom_roots: Vec<PathBuf> = loaded_settings
         .custom_roots
@@ -88,6 +93,7 @@ fn main() {
             let settings_for_window = loaded_settings.clone();
             let hotkey_for_window = hotkey_rx.clone();
             let tray_for_window = tray_rx.clone();
+            let init_folder_for_window = initial_folder_arg.clone();
             let window_background = match initial_backdrop {
                 settings::BackdropMode::Solid => WindowBackgroundAppearance::Opaque,
                 settings::BackdropMode::Mica => WindowBackgroundAppearance::MicaBackdrop,
@@ -111,14 +117,18 @@ fn main() {
             gpui_kit::open_window(window_opts, cx, move |window, cx| {
                 initial_palette.sync_platform(initial_backdrop, Some(window), cx);
                 cx.new(|cx| {
-                    AzurchApp::new(
+                    let mut app = AzurchApp::new(
                         engine_for_window,
                         settings_for_window,
                         hotkey_for_window,
                         tray_for_window,
                         window,
                         cx,
-                    )
+                    );
+                    if let Some(dir) = init_folder_for_window {
+                        app.browse_folder_in_fm(dir, cx);
+                    }
+                    app
                 })
             })
             .detach_and_log_err(cx);

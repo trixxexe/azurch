@@ -278,6 +278,79 @@ mod imp {
         ) -> i32;
     }
 
+    /// Returns `true` if the current process is running with Administrator privileges.
+    pub fn is_elevated() -> bool {
+        use windows::Win32::Security::{
+            GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+        };
+        use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+        let mut token = HANDLE::default();
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_ok();
+        if !ok {
+            return false;
+        }
+        let mut elevation = TOKEN_ELEVATION::default();
+        let mut ret_len = 0u32;
+        let info_ok = unsafe {
+            GetTokenInformation(
+                token,
+                TokenElevation,
+                Some((&mut elevation as *mut TOKEN_ELEVATION).cast()),
+                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                &mut ret_len,
+            )
+        }
+        .is_ok();
+        unsafe {
+            let _ = CloseHandle(token);
+        }
+        info_ok && elevation.TokenIsElevated != 0
+    }
+
+    /// Relaunches the current Azurch executable elevated via UAC (`ShellExecuteW("runas")`).
+    pub fn relaunch_as_admin() -> Result<()> {
+        let exe = std::env::current_exe()?;
+        let exe_w = to_wide(&exe.to_string_lossy());
+        let verb_w = to_wide("runas");
+        let ret = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(verb_w.as_ptr()),
+                PCWSTR(exe_w.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        check_shell_execute(ret, "runas")
+    }
+
+    /// Queries the GitHub Releases API for the latest tag and HTML URL (`(tag_name, html_url)`).
+    pub fn check_latest_github_release(repo: &str) -> Result<Option<(String, String)>> {
+        let url = format!("https://api.github.com/repos/{repo}/releases/latest");
+        let script = format!(
+            "$r = Invoke-RestMethod -Uri '{url}' -Headers @{{'User-Agent'='Azurch'}} -TimeoutSec 10; \
+             Write-Output \"$($r.tag_name)|$($r.html_url)\""
+        );
+        let output = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &script])
+            .output()?;
+        if !output.status.success() {
+            return Ok(None);
+        }
+        let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if let Some((tag, html)) = line.split_once('|')
+            && !tag.is_empty()
+        {
+            return Ok(Some((tag.to_string(), html.to_string())));
+        }
+        Ok(None)
+    }
+
+    pub fn open_url(url: &str) -> Result<()> {
+        open_file(url)
+    }
+
     pub fn set_window_dark_mode(dark: bool) {
         set_window_backdrop(dark, 1);
     }
@@ -636,7 +709,24 @@ mod imp {
                     return;
                 };
 
-                let icon = LoadIconW(None, IDI_APPLICATION).unwrap_or_default();
+                let icon = {
+                    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+                    use windows::Win32::UI::WindowsAndMessaging::{
+                        LoadImageW, HICON, IMAGE_ICON, LR_DEFAULTSIZE,
+                    };
+                    let hmod = GetModuleHandleW(None).ok().map(Into::into);
+                    let custom = LoadImageW(
+                        hmod,
+                        PCWSTR(1usize as *const u16), // resource ID 1 embedded by winresource
+                        IMAGE_ICON,
+                        0,
+                        0,
+                        LR_DEFAULTSIZE,
+                    )
+                    .ok()
+                    .map(|h| HICON(h.0));
+                    custom.unwrap_or_else(|| LoadIconW(None, IDI_APPLICATION).unwrap_or_default())
+                };
                 let mut nid = NOTIFYICONDATAW {
                     cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
                     hWnd: hwnd,
@@ -797,6 +887,22 @@ mod imp {
 
     pub fn find_locking_processes(_path: &str) -> Vec<LockingProcess> {
         Vec::new()
+    }
+
+    pub fn is_elevated() -> bool {
+        false
+    }
+
+    pub fn relaunch_as_admin() -> Result<()> {
+        Ok(())
+    }
+
+    pub fn check_latest_github_release(_repo: &str) -> Result<Option<(String, String)>> {
+        Ok(None)
+    }
+
+    pub fn open_url(url: &str) -> Result<()> {
+        open_file(url)
     }
 
     pub fn set_window_dark_mode(_dark: bool) {}

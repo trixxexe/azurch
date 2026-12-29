@@ -64,7 +64,32 @@ impl AzurchApp {
                             } else {
                                 "Live"
                             }),
-                    ),
+                    )
+                    .when(!self.is_elevated, |el| {
+                        el.child(
+                            div()
+                                .id("hdr-elevate")
+                                .px_2()
+                                .h(px(20.0))
+                                .flex()
+                                .items_center()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .border_1()
+                                .border_color(p.border_subtle)
+                                .text_xs()
+                                .text_color(p.text_secondary)
+                                .hover(|s| s.bg(p.bg_elevated).text_color(p.text_primary))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if azurch_win32::relaunch_as_admin().is_ok() {
+                                        cx.quit();
+                                    } else {
+                                        this.show_toast("Elevation cancelled", true, cx);
+                                    }
+                                }))
+                                .child("Run as Admin"),
+                        )
+                    }),
             )
             .child(
                 h_flex()
