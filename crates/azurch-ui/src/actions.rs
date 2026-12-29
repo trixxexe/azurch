@@ -18,10 +18,12 @@ impl AzurchApp {
             _ => self.raw_query.clone(),
         };
 
-        if self.page == Page::Search
-            && let Some(ref scope) = self.folder_scope
-        {
-            q = format!("path:\"{scope}\" {q}");
+        if self.page == Page::Search {
+            if let Some(ref scope) = self.folder_scope {
+                q = format!("path:\"{scope}\" {q}");
+            } else if let Some(ref drv) = self.drive_filter {
+                q = format!("path:\"{drv}\" {q}");
+            }
         }
 
         let exclusions = if self.settings.exclude_noisy {

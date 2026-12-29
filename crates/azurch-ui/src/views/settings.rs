@@ -248,9 +248,21 @@ impl AzurchApp {
                                     .child(
                                         toolbar_btn("cfg-save-snap", "save", "Save Snapshot", false, false, p)
                                         .on_click(cx.listener(|this, _, _, cx| {
-                                            this.engine.save_snapshot_now();
-                                            this.status_note = "Snapshot saved".to_string();
+                                            let eng = std::sync::Arc::clone(&this.engine);
+                                            this.status_note = "Saving snapshot...".to_string();
                                             cx.notify();
+                                            cx.spawn(async move |this, cx| {
+                                                cx.background_executor()
+                                                    .spawn(async move {
+                                                        eng.save_snapshot_now();
+                                                    })
+                                                    .await;
+                                                let _ = this.update(cx, |app, cx| {
+                                                    app.status_note = "Snapshot saved".to_string();
+                                                    cx.notify();
+                                                });
+                                            })
+                                            .detach();
                                         })),
                                     )
                                     .child(

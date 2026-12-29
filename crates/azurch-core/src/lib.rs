@@ -1,4 +1,5 @@
 pub mod content_search;
+pub mod file_ops;
 pub mod index;
 pub mod ntfs;
 pub mod query;
@@ -49,21 +50,22 @@ impl AzurchEngine {
     /// delta catch-up), falling back to `jwalk` + `notify` on non-NTFS volumes or
     /// when running without Administrator privileges.
     pub fn start_indexing(&self, custom_roots: Vec<PathBuf>) {
-        self.start_indexing_inner(custom_roots, false);
+        let _ = self.start_indexing_inner(custom_roots, false);
     }
 
     /// Forces a full rebuild from disk, skipping any cached snapshot or USN delta catch-up.
-    pub fn rebuild_index(&self, custom_roots: Vec<PathBuf>) {
-        self.start_indexing_inner(custom_roots, true);
+    /// Returns `true` if a rebuild was started, or `false` if indexing is already running.
+    pub fn rebuild_index(&self, custom_roots: Vec<PathBuf>) -> bool {
+        self.start_indexing_inner(custom_roots, true)
     }
 
-    fn start_indexing_inner(&self, custom_roots: Vec<PathBuf>, force_rebuild: bool) {
+    fn start_indexing_inner(&self, custom_roots: Vec<PathBuf>, force_rebuild: bool) -> bool {
         if self
             .indexing_active
             .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
             .is_err()
         {
-            return;
+            return false;
         }
 
         // Stop previous USN & notify watchers before starting new ones
@@ -173,49 +175,102 @@ impl AzurchEngine {
                                 }
                             }
 
-                            // Full MFT sweep when no valid snapshot exists or rebuild forced
-                            *index.write() = FileIndex::with_capacity(262_144);
+                            // Full MFT sweep when no valid snapshot exists or rebuild forced.
+                            // If running without elevation, fall back to parallel multi-drive jwalk
+                            // so D:\ and other drives finish in seconds instead of waiting behind C:\!
+                            let mut fallback_vols: Vec<ntfs::NtfsVolume> = Vec::new();
+                            let had_snapshot = !force_rebuild && index.read().active_count > 0;
+                            let mut mft_succeeded = false;
+                            let mut temp_vols: Vec<(ntfs::NtfsVolume, Result<(u16, u64, i64, usize), anyhow::Error>)> = Vec::new();
+
+                            if !had_snapshot || force_rebuild {
+                                *index.write() = FileIndex::with_capacity(262_144);
+                            }
+
                             for vol in ntfs_vols {
-                                match ntfs::index_ntfs_volume(&index, &vol, Some(&tx)) {
-                                    Ok((v_idx, j_id, next_usn, _count)) => {
-                                        ntfs::spawn_usn_watcher(
-                                            Arc::clone(&index),
-                                            vol,
-                                            v_idx,
-                                            j_id,
-                                            next_usn,
-                                            Arc::clone(&stop),
-                                            Some(tx.clone()),
-                                        );
+                                if !mft_succeeded && had_snapshot && !force_rebuild {
+                                    // Probe MFT access quickly before wiping a valid cached snapshot.
+                                    match ntfs::index_ntfs_volume(&index, &vol, Some(&tx)) {
+                                        Ok(ok) => {
+                                            mft_succeeded = true;
+                                            temp_vols.push((vol, Ok(ok)));
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "NTFS MFT failed for {} ({}), keeping snapshot & falling back to parallel drive scan",
+                                                vol.root_path, e
+                                            );
+                                            fallback_vols.push(vol);
+                                        }
                                     }
-                                    Err(e) => {
-                                        warn!(
-                                            "NTFS MFT failed for {} ({}), falling back to directory scan",
-                                            vol.root_path, e
-                                        );
-                                        let root_pb = PathBuf::from(&vol.root_path);
-                                        if let Ok((vol_idx, _)) = scan_directory_tree(
-                                            &index,
-                                            &root_pb,
-                                            &vol.label,
-                                            Some(&tx),
-                                        ) && let Ok(w) = start_notify_watcher(
-                                            Arc::clone(&index),
-                                            vol_idx,
-                                            root_pb,
-                                            Some(tx.clone()),
-                                        ) {
-                                            watchers_ref.lock().push(w);
+                                } else {
+                                    match ntfs::index_ntfs_volume(&index, &vol, Some(&tx)) {
+                                        Ok(ok) => {
+                                            mft_succeeded = true;
+                                            temp_vols.push((vol, Ok(ok)));
+                                        }
+                                        Err(e) => {
+                                            warn!(
+                                                "NTFS MFT failed for {} ({}), falling back to parallel drive scan",
+                                                vol.root_path, e
+                                            );
+                                            fallback_vols.push(vol);
                                         }
                                     }
                                 }
                             }
+
+                            for (vol, res) in temp_vols {
+                                if let Ok((v_idx, j_id, next_usn, _count)) = res {
+                                    ntfs::spawn_usn_watcher(
+                                        Arc::clone(&index),
+                                        vol,
+                                        v_idx,
+                                        j_id,
+                                        next_usn,
+                                        Arc::clone(&stop),
+                                        Some(tx.clone()),
+                                    );
+                                }
+                            }
+
+                            if !fallback_vols.is_empty() {
+                                if !mft_succeeded && (!had_snapshot || force_rebuild) {
+                                    *index.write() = FileIndex::with_capacity(131_072);
+                                }
+                                std::thread::scope(|s| {
+                                    for vol in fallback_vols {
+                                        let idx_ref = Arc::clone(&index);
+                                        let tx_ref = tx.clone();
+                                        let watchers_inner = Arc::clone(&watchers_ref);
+                                        s.spawn(move || {
+                                            let root_pb = PathBuf::from(&vol.root_path);
+                                            if let Ok((vol_idx, _)) = scan_directory_tree(
+                                                &idx_ref,
+                                                &root_pb,
+                                                &vol.label,
+                                                Some(&tx_ref),
+                                            ) && let Ok(w) = start_notify_watcher(
+                                                Arc::clone(&idx_ref),
+                                                vol_idx,
+                                                root_pb,
+                                                Some(tx_ref),
+                                            ) {
+                                                watchers_inner.lock().push(w);
+                                            }
+                                        });
+                                    }
+                                });
+                            }
+
                             let _ = snapshot::save_snapshot(&index.read(), &snap_path);
-                            spawn_bulk_hydration(
-                                Arc::clone(&index),
-                                Arc::clone(&stop),
-                                tx.clone(),
-                            );
+                            if mft_succeeded {
+                                spawn_bulk_hydration(
+                                    Arc::clone(&index),
+                                    Arc::clone(&stop),
+                                    tx.clone(),
+                                );
+                            }
                             return;
                         }
                     }
@@ -258,7 +313,69 @@ impl AzurchEngine {
             let _ = self
                 .event_tx
                 .send(IndexEvent::Error(format!("Failed to start indexer: {err}")));
+            return false;
         }
+        true
+    }
+
+    /// Immediately marks a filesystem path (and its subtree, if directory) deleted in the index.
+    pub fn mark_path_deleted(&self, path: &std::path::Path) {
+        let p_str = path.to_string_lossy();
+        let frn = index::hash_path_frn(&p_str);
+        let mut guard = self.index.write();
+        for v_idx in 0..guard.volumes.len() {
+            if !guard.volumes[v_idx].is_ntfs {
+                guard.mark_subtree_deleted(v_idx as u16, frn);
+            }
+        }
+        let _ = self.event_tx.send(IndexEvent::LiveChange);
+    }
+
+    /// Immediately inserts or refreshes a single path in the index after a File Manager operation.
+    pub fn upsert_single_path(&self, path: &std::path::Path) {
+        let Ok(meta) = std::fs::metadata(path) else {
+            self.mark_path_deleted(path);
+            return;
+        };
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            return;
+        };
+        let is_dir = meta.is_dir();
+        let size = if is_dir { 0 } else { meta.len() };
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let mut flags = 0u8;
+        if is_dir {
+            flags |= index::EntryFlags::DIR;
+        }
+        if name.starts_with('.') {
+            flags |= index::EntryFlags::HIDDEN;
+        }
+        let p_str = path.to_string_lossy();
+        let frn = index::hash_path_frn(&p_str);
+
+        let mut guard = self.index.write();
+        let vol_idx = guard
+            .volumes
+            .iter()
+            .find(|v| p_str.starts_with(&v.root_path) || p_str.to_ascii_lowercase().starts_with(&v.root_path.to_ascii_lowercase()))
+            .map(|v| v.id);
+        let Some(v_idx) = vol_idx else {
+            return;
+        };
+        let parent_id = path
+            .parent()
+            .and_then(|p| {
+                let p_frn = index::hash_path_frn(&p.to_string_lossy());
+                guard.frn_map.get(&(v_idx, p_frn)).copied()
+            })
+            .unwrap_or(index::FileId::NONE);
+        guard.upsert(v_idx, frn, parent_id, name, size, mtime, flags);
+        let _ = self.event_tx.send(IndexEvent::LiveChange);
     }
 
     pub fn save_snapshot_now(&self) {
@@ -491,26 +608,34 @@ fn spawn_bulk_hydration(
                     continue;
                 }
 
-                let mut updates = Vec::with_capacity(batch.len());
-                for (id, path) in batch {
-                    if stop.load(Ordering::Relaxed) {
-                        return;
-                    }
-                    match std::fs::metadata(&path) {
-                        Ok(meta) => {
-                            let sz = if meta.is_dir() { 0 } else { meta.len() };
-                            let mt = meta
-                                .modified()
-                                .ok()
-                                .and_then(|st| st.duration_since(std::time::UNIX_EPOCH).ok())
-                                .map(|d| d.as_secs() as i64)
-                                .unwrap_or(1);
-                            updates.push((id, sz, mt.max(1)));
-                        }
-                        Err(_) => {
-                            updates.push((id, 0, -1));
-                        }
-                    }
+                let updates: Vec<(index::FileId, u64, i64)> = {
+                    use rayon::prelude::*;
+                    batch
+                        .par_iter()
+                        .filter_map(|(id, path)| {
+                            if stop.load(Ordering::Relaxed) {
+                                return None;
+                            }
+                            match std::fs::metadata(path) {
+                                Ok(meta) => {
+                                    let sz = if meta.is_dir() { 0 } else { meta.len() };
+                                    let mt = meta
+                                        .modified()
+                                        .ok()
+                                        .and_then(|st| {
+                                            st.duration_since(std::time::UNIX_EPOCH).ok()
+                                        })
+                                        .map(|d| d.as_secs() as i64)
+                                        .unwrap_or(1);
+                                    Some((*id, sz, mt.max(1)))
+                                }
+                                Err(_) => Some((*id, 0, -1)),
+                            }
+                        })
+                        .collect()
+                };
+                if stop.load(Ordering::Relaxed) {
+                    return;
                 }
 
                 if !updates.is_empty() {
@@ -539,10 +664,20 @@ fn spawn_bulk_hydration(
 }
 
 fn default_fallback_roots() -> Vec<PathBuf> {
-    if let Some(home) = dirs::home_dir() {
-        vec![home]
-    } else {
-        vec![PathBuf::from(".")]
+    #[cfg(windows)]
+    {
+        file_ops::list_available_roots()
+            .into_iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = dirs::home_dir() {
+            vec![home]
+        } else {
+            vec![PathBuf::from(".")]
+        }
     }
 }
 

@@ -1,3 +1,4 @@
+mod files;
 mod header;
 mod media_grid;
 mod preview;

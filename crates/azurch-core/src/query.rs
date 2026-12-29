@@ -40,6 +40,7 @@ pub enum Term {
     Fuzzy(String),
     Exact {
         raw: String,
+        lower: String,
     },
     Regex(Regex),
     Extension(Vec<String>),
@@ -296,7 +297,8 @@ fn parse_term(body: &str, case_sensitive: bool) -> Option<Term> {
     if body.len() >= 2 && body.starts_with('"') && body.ends_with('"') {
         let inner = body[1..body.len() - 1].to_string();
         if !inner.is_empty() {
-            return Some(Term::Exact { raw: inner });
+            let lower = inner.to_ascii_lowercase();
+            return Some(Term::Exact { raw: inner, lower });
         }
     }
 
@@ -367,75 +369,78 @@ fn parse_bytes(s: &str) -> Option<u64> {
 }
 
 #[inline]
+fn ext_in_list(ext: &str, list: &[&str]) -> bool {
+    !ext.is_empty() && list.iter().any(|cand| ext.eq_ignore_ascii_case(cand))
+}
+
+#[inline]
+pub(crate) fn find_ascii_ci(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    if needle_lower.is_empty() {
+        return Some(0);
+    }
+    if haystack.len() < needle_lower.len() {
+        return None;
+    }
+    let first_lo = needle_lower[0];
+    let first_hi = first_lo.to_ascii_uppercase();
+    let tail = &needle_lower[1..];
+    let max_start = haystack.len() - needle_lower.len();
+    let mut offset = 0usize;
+
+    while offset <= max_start {
+        let rel = if first_lo == first_hi {
+            memchr::memchr(first_lo, &haystack[offset..=max_start])
+        } else {
+            memchr::memchr2(first_lo, first_hi, &haystack[offset..=max_start])
+        }?;
+        let pos = offset + rel;
+        if tail.is_empty()
+            || haystack[pos + 1..pos + 1 + tail.len()].eq_ignore_ascii_case(tail)
+        {
+            return Some(pos);
+        }
+        offset = pos + 1;
+    }
+    None
+}
+
+#[inline]
+pub(crate) fn cmp_ascii_ci(a: &str, b: &str) -> std::cmp::Ordering {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let len = ab.len().min(bb.len());
+    for i in 0..len {
+        let ord = ab[i].to_ascii_lowercase().cmp(&bb[i].to_ascii_lowercase());
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    ab.len().cmp(&bb.len())
+}
+
+#[inline]
 fn matches_preset(preset: FilterPreset, entry: &FileEntry, ext: &str) -> bool {
+    const CODE_EXTS: &[&str] = &[
+        "rs", "ts", "tsx", "js", "jsx", "py", "go", "c", "cpp", "h", "hpp", "cs", "java", "kt",
+        "swift", "zig", "toml", "yaml", "yml", "json", "sql", "sh", "ps1", "html", "css",
+    ];
+    const DOC_EXTS: &[&str] = &[
+        "md", "txt", "pdf", "doc", "docx", "rtf", "odt", "csv", "xlsx", "pptx",
+    ];
+    const MEDIA_EXTS: &[&str] = &[
+        "png", "jpg", "jpeg", "gif", "webp", "svg", "mp4", "mkv", "mov", "avi", "mp3", "wav",
+        "flac", "ogg",
+    ];
+    const ARCHIVE_EXTS: &[&str] = &["zip", "7z", "rar", "tar", "gz", "xz", "zst", "iso"];
+
     match preset {
         FilterPreset::All => true,
         FilterPreset::Files => !entry.flags.is_dir(),
         FilterPreset::Folders => entry.flags.is_dir(),
-        FilterPreset::Code => {
-            !entry.flags.is_dir()
-                && matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "rs" | "ts"
-                        | "tsx"
-                        | "js"
-                        | "jsx"
-                        | "py"
-                        | "go"
-                        | "c"
-                        | "cpp"
-                        | "h"
-                        | "hpp"
-                        | "cs"
-                        | "java"
-                        | "kt"
-                        | "swift"
-                        | "zig"
-                        | "toml"
-                        | "yaml"
-                        | "yml"
-                        | "json"
-                        | "sql"
-                        | "sh"
-                        | "ps1"
-                        | "html"
-                        | "css"
-                )
-        }
-        FilterPreset::Docs => {
-            !entry.flags.is_dir()
-                && matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "md" | "txt" | "pdf" | "doc" | "docx" | "rtf" | "odt" | "csv" | "xlsx" | "pptx"
-                )
-        }
-        FilterPreset::Media => {
-            !entry.flags.is_dir()
-                && matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "png"
-                        | "jpg"
-                        | "jpeg"
-                        | "gif"
-                        | "webp"
-                        | "svg"
-                        | "mp4"
-                        | "mkv"
-                        | "mov"
-                        | "avi"
-                        | "mp3"
-                        | "wav"
-                        | "flac"
-                        | "ogg"
-                )
-        }
-        FilterPreset::Archives => {
-            !entry.flags.is_dir()
-                && matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "zst" | "iso"
-                )
-        }
+        FilterPreset::Code => !entry.flags.is_dir() && ext_in_list(ext, CODE_EXTS),
+        FilterPreset::Docs => !entry.flags.is_dir() && ext_in_list(ext, DOC_EXTS),
+        FilterPreset::Media => !entry.flags.is_dir() && ext_in_list(ext, MEDIA_EXTS),
+        FilterPreset::Archives => !entry.flags.is_dir() && ext_in_list(ext, ARCHIVE_EXTS),
     }
 }
 
@@ -509,14 +514,14 @@ pub fn execute_query_sorted(
             return None;
         }
         let id = FileId(idx as u32);
-        if index.is_excluded(id, &query.exclusions) {
-            return None;
-        }
         let ext = index.entry_ext(entry);
         if !matches_preset(query.preset, entry, ext) {
             return None;
         }
         if query.or_groups.is_empty() {
+            if index.is_excluded(id, &query.exclusions) {
+                return None;
+            }
             return Some(SearchHit {
                 id,
                 score: 10,
@@ -568,10 +573,14 @@ pub fn execute_query_sorted(
         }
 
         if matched_any_or {
+            // Defer parent-chain exclusion walk until after cheap name/ext/size match.
+            if index.is_excluded(id, &query.exclusions) {
+                return None;
+            }
             // Slight boost for exact/prefix matches and shorter names
             let len_penalty = (name.len() as i32).min(60);
             Some(SearchHit {
-                id: FileId(idx as u32),
+                id,
                 score: best_score - len_penalty / 4,
                 match_ranges: best_ranges,
             })
@@ -603,7 +612,7 @@ pub fn execute_query_sorted(
             SortColumn::Name => {
                 let na = index.entry_name(&entries[a.id.0 as usize]);
                 let nb = index.entry_name(&entries[b.id.0 as usize]);
-                na.to_ascii_lowercase().cmp(&nb.to_ascii_lowercase())
+                cmp_ascii_ci(na, nb)
             }
             SortColumn::Size => {
                 let sa = entries[a.id.0 as usize].size;
@@ -618,7 +627,7 @@ pub fn execute_query_sorted(
             SortColumn::Extension => {
                 let ea = index.entry_ext(&entries[a.id.0 as usize]);
                 let eb = index.entry_ext(&entries[b.id.0 as usize]);
-                ea.to_ascii_lowercase().cmp(&eb.to_ascii_lowercase())
+                cmp_ascii_ci(ea, eb)
             }
         };
         if sort_col == SortColumn::Relevance {
@@ -663,37 +672,31 @@ fn eval_term(
                     return (true, bonus, Some((pos, pos + raw.len())));
                 }
                 (false, 0, None)
+            } else if let Some(pos) = find_ascii_ci(name.as_bytes(), lower.as_bytes()) {
+                let bonus = if name.len() == lower.len() && pos == 0 {
+                    200
+                } else if pos == 0 {
+                    100
+                } else {
+                    40
+                };
+                (true, bonus, Some((pos, pos + lower.len())))
             } else {
-                let name_low = name.to_ascii_lowercase();
-                if let Some(pos) = memmem::find(name_low.as_bytes(), lower.as_bytes()) {
-                    let bonus = if name_low == *lower {
-                        200
-                    } else if pos == 0 {
-                        100
-                    } else {
-                        40
-                    };
-                    return (true, bonus, Some((pos, pos + lower.len())));
-                }
                 (false, 0, None)
             }
         }
         Term::Fuzzy(needle) => fuzzy_match(name, needle),
-        Term::Exact { raw } => {
+        Term::Exact { raw, lower } => {
             if case_sensitive {
                 if let Some(pos) = memmem::find(name.as_bytes(), raw.as_bytes()) {
                     (true, 150, Some((pos, pos + raw.len())))
                 } else {
                     (false, 0, None)
                 }
+            } else if let Some(pos) = find_ascii_ci(name.as_bytes(), lower.as_bytes()) {
+                (true, 150, Some((pos, pos + lower.len())))
             } else {
-                let name_low = name.to_ascii_lowercase();
-                let raw_low = raw.to_ascii_lowercase();
-                if let Some(pos) = memmem::find(name_low.as_bytes(), raw_low.as_bytes()) {
-                    (true, 150, Some((pos, pos + raw_low.len())))
-                } else {
-                    (false, 0, None)
-                }
+                (false, 0, None)
             }
         }
         Term::Regex(re) => {
@@ -704,8 +707,7 @@ fn eval_term(
             }
         }
         Term::Extension(exts) => {
-            let ext_low = ext.to_ascii_lowercase();
-            let ok = exts.contains(&ext_low);
+            let ok = !ext.is_empty() && exts.iter().any(|e| ext.eq_ignore_ascii_case(e));
             (ok, if ok { 30 } else { 0 }, None)
         }
         Term::SizeRange { min, max } => {

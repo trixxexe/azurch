@@ -1,7 +1,7 @@
 use crate::app::AzurchApp;
 use crate::icons::d2_icon;
 use crate::state::Page;
-use crate::theme::MONO_FONT;
+use crate::theme::{format_bytes, MONO_FONT};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -10,8 +10,9 @@ impl AzurchApp {
     pub(crate) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
         let pin_count = self.settings.pinned_paths.len();
-        let nav_items: [(Page, &'static str, &'static str, Option<usize>); 5] = [
+        let nav_items: [(Page, &'static str, &'static str, Option<usize>); 6] = [
             (Page::Search, "search", "Search", None),
+            (Page::Files, "folder-open", "Files", None),
             (Page::LargestFiles, "hard-drive", "Top Files", None),
             (Page::RecentToday, "clock", "Recent", None),
             (
@@ -24,80 +25,170 @@ impl AzurchApp {
         ];
 
         v_flex()
-            .w(px(160.0))
+            .w(px(168.0))
             .h_full()
+            .justify_between()
             .bg(p.bg_surface)
             .border_r_1()
             .border_color(p.border_subtle)
             .p_2()
-            .gap_1()
-            .children(nav_items.into_iter().enumerate().map(
-                |(ix, (pg, icon_name, title, badge_count))| {
-                    let active = self.page == pg;
-                    let fg = if active {
-                        p.text_primary
-                    } else {
-                        p.text_secondary
-                    };
-                    h_flex()
-                        .id(("nav", ix))
-                        .w_full()
-                        .h(px(32.0))
-                        .px_2()
-                        .gap_2()
-                        .items_center()
-                        .justify_between()
-                        .whitespace_nowrap()
-                        .rounded_sm()
-                        .cursor_pointer()
-                        .border_l_2()
-                        .when(active, |el| {
-                            el.bg(p.bg_elevated).border_color(p.accent)
-                        })
-                        .when(!active, |el| {
-                            el.border_color(gpui_kit::transparent_black())
-                                .hover(|s| s.bg(p.bg_elevated))
-                        })
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.page = pg;
-                            if pg != Page::Settings {
-                                this.run_search(true, cx);
-                            } else {
-                                cx.notify();
-                            }
-                        }))
+            .child(
+                v_flex().gap_1().children(nav_items.into_iter().enumerate().map(
+                    |(ix, (pg, icon_name, title, badge_count))| {
+                        let active = self.page == pg;
+                        let fg = if active {
+                            p.text_primary
+                        } else {
+                            p.text_secondary
+                        };
+                        h_flex()
+                            .id(("nav", ix))
+                            .w_full()
+                            .h(px(32.0))
+                            .px_2()
+                            .gap_2()
+                            .items_center()
+                            .justify_between()
+                            .whitespace_nowrap()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .border_l_2()
+                            .when(active, |el| {
+                                el.bg(p.bg_elevated).border_color(p.accent)
+                            })
+                            .when(!active, |el| {
+                                el.border_color(gpui_kit::transparent_black())
+                                    .hover(|s| s.bg(p.bg_elevated))
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.page = pg;
+                                if pg == Page::Files {
+                                    let dir = this.fm_panes[this.fm_active_pane].current_dir.clone();
+                                    this.fm_navigate(this.fm_active_pane, dir, false, cx);
+                                } else if pg != Page::Settings {
+                                    this.run_search(true, cx);
+                                } else {
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(d2_icon(
+                                        icon_name,
+                                        14.0,
+                                        if active { p.accent } else { p.text_secondary },
+                                    ))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .font_weight(if active {
+                                                FontWeight::MEDIUM
+                                            } else {
+                                                FontWeight::NORMAL
+                                            })
+                                            .text_color(fg)
+                                            .child(title),
+                                    ),
+                            )
+                            .when_some(badge_count, |el, count| {
+                                el.child(
+                                    div()
+                                        .font_family(MONO_FONT)
+                                        .text_xs()
+                                        .text_right()
+                                        .text_color(p.text_muted)
+                                        .child(count.to_string()),
+                                )
+                            })
+                    },
+                )),
+            )
+            .when(!self.drive_stats.is_empty(), |el| {
+                el.child(
+                    v_flex()
+                        .pt_2()
+                        .gap_1()
+                        .border_t_1()
+                        .border_color(p.border_subtle)
                         .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(d2_icon(
-                                    icon_name,
-                                    14.0,
-                                    if active { p.accent } else { p.text_secondary },
-                                ))
+                            div()
+                                .px_2()
+                                .text_xs()
+                                .text_color(p.text_muted)
+                                .child("Drives"),
+                        )
+                        .children(self.drive_stats.iter().enumerate().map(|(ix, d)| {
+                            let root = d.root.clone();
+                            let used_pct = if d.total_bytes > 0 {
+                                ((d.total_bytes.saturating_sub(d.free_bytes)) as f32
+                                    / d.total_bytes as f32)
+                                    .clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            let is_filtered = self
+                                .drive_filter
+                                .as_deref()
+                                .is_some_and(|f| f.eq_ignore_ascii_case(&d.root));
+                            v_flex()
+                                .id(("sb-drive", ix))
+                                .px_2()
+                                .py_1()
+                                .gap_1()
+                                .rounded_sm()
+                                .cursor_pointer()
+                                .when(is_filtered, |el| el.bg(p.bg_elevated))
+                                .hover(|s| s.bg(p.bg_elevated))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    if this.page == Page::Files {
+                                        this.fm_navigate(
+                                            this.fm_active_pane,
+                                            root.clone(),
+                                            true,
+                                            cx,
+                                        );
+                                    } else {
+                                        this.drive_filter = Some(root.clone());
+                                        this.page = Page::Search;
+                                        this.run_search(true, cx);
+                                    }
+                                }))
+                                .child(
+                                    h_flex()
+                                        .justify_between()
+                                        .items_center()
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_color(p.text_primary)
+                                                .child(d.root.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(MONO_FONT)
+                                                .text_color(p.text_muted)
+                                                .child(format_bytes(d.free_bytes)),
+                                        ),
+                                )
                                 .child(
                                     div()
-                                        .text_xs()
-                                        .font_weight(if active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(fg)
-                                        .child(title),
-                                ),
-                        )
-                        .when_some(badge_count, |el, count| {
-                            el.child(
-                                div()
-                                    .font_family(MONO_FONT)
-                                    .text_xs()
-                                    .text_right()
-                                    .text_color(p.text_muted)
-                                    .child(count.to_string()),
-                            )
-                        })
-                },
-            ))
+                                        .w_full()
+                                        .h(px(2.0))
+                                        .rounded_sm()
+                                        .bg(p.border_subtle)
+                                        .overflow_hidden()
+                                        .child(
+                                            div()
+                                                .w(relative(used_pct))
+                                                .h_full()
+                                                .bg(p.accent),
+                                        ),
+                                )
+                        })),
+                )
+            })
     }
 }

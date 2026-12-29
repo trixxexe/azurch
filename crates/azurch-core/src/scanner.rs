@@ -42,7 +42,7 @@ pub fn scan_directory_tree(
 
     let mut path_to_id: HashMap<PathBuf, FileId> = HashMap::with_capacity(16_384);
     let mut inserted_links: Vec<(FileId, PathBuf)> = Vec::with_capacity(16_384);
-    let mut batch: Vec<(PathBuf, PathBuf, String, u64, i64, u8)> = Vec::with_capacity(4096);
+    let mut batch: Vec<(PathBuf, PathBuf, String, u64, i64, u8)> = Vec::with_capacity(16_384);
     let mut total = 0usize;
 
     let flush_batch = |batch: &mut Vec<(PathBuf, PathBuf, String, u64, i64, u8)>,
@@ -65,7 +65,27 @@ pub fn scan_directory_tree(
         }
     };
 
-    for entry_res in WalkDir::new(root).skip_hidden(false).follow_links(false) {
+    for entry_res in WalkDir::new(root)
+        .skip_hidden(false)
+        .follow_links(false)
+        .process_read_dir(|_depth, _path, _state, children| {
+            children.retain(|child_res| {
+                let Ok(child) = child_res else { return false };
+                if !child.file_type().is_dir() {
+                    return true;
+                }
+                let name = child.file_name().to_string_lossy();
+                !matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "$recycle.bin"
+                        | "system volume information"
+                        | "winsxs"
+                        | "recovery"
+                        | "perflogs"
+                )
+            });
+        })
+    {
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -105,7 +125,7 @@ pub fn scan_directory_tree(
         batch.push((path, parent_path, name, size, mtime, flags));
         total += 1;
 
-        if batch.len() >= 4096 {
+        if batch.len() >= 16_384 {
             flush_batch(&mut batch, &mut path_to_id, &mut inserted_links);
             if let Some(tx) = events {
                 let _ = tx.send(IndexEvent::ScanProgress {

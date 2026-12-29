@@ -256,19 +256,100 @@ impl AzurchApp {
                             ),
                         )
                         .child(
-                            toolbar_btn(
-                                "excl-toggle",
-                                "eye-off",
-                                "Excluded",
-                                self.settings.exclude_noisy,
-                                false,
-                                p,
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.settings.exclude_noisy = !this.settings.exclude_noisy;
-                                this.settings.save();
-                                this.run_search(true, cx);
-                            })),
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .when(self.drive_stats.len() > 1, |el| {
+                                    el.child(
+                                        h_flex()
+                                            .gap_1()
+                                            .items_center()
+                                            .child(
+                                                div()
+                                                    .id("drv-all")
+                                                    .px_2()
+                                                    .h(px(22.0))
+                                                    .flex()
+                                                    .items_center()
+                                                    .rounded_sm()
+                                                    .cursor_pointer()
+                                                    .font_family(MONO_FONT)
+                                                    .text_xs()
+                                                    .border_1()
+                                                    .border_color(if self.drive_filter.is_none() {
+                                                        p.accent
+                                                    } else {
+                                                        p.border_subtle
+                                                    })
+                                                    .text_color(if self.drive_filter.is_none() {
+                                                        p.text_primary
+                                                    } else {
+                                                        p.text_muted
+                                                    })
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.drive_filter = None;
+                                                        this.run_search(true, cx);
+                                                    }))
+                                                    .child("All"),
+                                            )
+                                            .children(self.drive_stats.iter().enumerate().map(
+                                                |(ix, d)| {
+                                                    let root = d.root.clone();
+                                                    let active = self
+                                                        .drive_filter
+                                                        .as_deref()
+                                                        .is_some_and(|f| {
+                                                            f.eq_ignore_ascii_case(&d.root)
+                                                        });
+                                                    div()
+                                                        .id(("drv-pill", ix))
+                                                        .px_2()
+                                                        .h(px(22.0))
+                                                        .flex()
+                                                        .items_center()
+                                                        .rounded_sm()
+                                                        .cursor_pointer()
+                                                        .font_family(MONO_FONT)
+                                                        .text_xs()
+                                                        .border_1()
+                                                        .border_color(if active {
+                                                            p.accent
+                                                        } else {
+                                                            p.border_subtle
+                                                        })
+                                                        .text_color(if active {
+                                                            p.text_primary
+                                                        } else {
+                                                            p.text_muted
+                                                        })
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.drive_filter =
+                                                                    Some(root.clone());
+                                                                this.folder_scope = None;
+                                                                this.run_search(true, cx);
+                                                            },
+                                                        ))
+                                                        .child(d.root.clone())
+                                                },
+                                            )),
+                                    )
+                                })
+                                .child(
+                                    toolbar_btn(
+                                        "excl-toggle",
+                                        "eye-off",
+                                        "Excluded",
+                                        self.settings.exclude_noisy,
+                                        false,
+                                        p,
+                                    )
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings.exclude_noisy = !this.settings.exclude_noisy;
+                                        this.settings.save();
+                                        this.run_search(true, cx);
+                                    })),
+                                ),
                         ),
                 )
             })

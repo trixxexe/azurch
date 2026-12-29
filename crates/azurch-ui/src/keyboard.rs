@@ -13,25 +13,98 @@ impl AzurchApp {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
 
-        if ctrl && key == "k" {
+        if key == "escape" && self.fm_modal.is_some() {
+            self.fm_close_modal(cx);
+            return;
+        }
+        if self.fm_modal.is_some() {
+            return;
+        }
+
+        if self.page == Page::Files {
+            if ctrl && shift && key.eq_ignore_ascii_case("n") {
+                return self.fm_open_modal(crate::state::FileOpModalKind::NewFolder, window, cx);
+            }
+            if ctrl && key.eq_ignore_ascii_case("d") {
+                self.fm_dual_pane = !self.fm_dual_pane;
+                if self.fm_dual_pane {
+                    let dir1 = self.fm_panes[1].current_dir.clone();
+                    self.fm_navigate(1, dir1, false, cx);
+                } else {
+                    self.fm_active_pane = 0;
+                }
+                cx.notify();
+                return;
+            }
+            if ctrl && key.eq_ignore_ascii_case("c") {
+                return self.fm_copy_selected(cx);
+            }
+            if ctrl && key.eq_ignore_ascii_case("x") {
+                return self.fm_cut_selected(cx);
+            }
+            if ctrl && key.eq_ignore_ascii_case("v") {
+                return self.fm_paste(cx);
+            }
+            match key {
+                "f2" => return self.fm_open_rename_selected(window, cx),
+                "delete" => return self.fm_trash_selected(cx),
+                "backspace" => return self.fm_go_up(cx),
+                "right" if event.keystroke.modifiers.alt => return self.fm_go_forward(cx),
+                "left" if event.keystroke.modifiers.alt => return self.fm_go_back(cx),
+                "down" => {
+                    let idx = self.fm_active_pane;
+                    let len = self.fm_panes[idx].entries.len();
+                    if len > 0 {
+                        let next = self.fm_panes[idx]
+                            .selected_idx
+                            .map(|i| (i + 1).min(len - 1))
+                            .unwrap_or(0);
+                        self.fm_select(idx, next, cx);
+                    }
+                    return;
+                }
+                "up" => {
+                    let idx = self.fm_active_pane;
+                    let len = self.fm_panes[idx].entries.len();
+                    if len > 0 {
+                        let prev = self.fm_panes[idx]
+                            .selected_idx
+                            .map(|i| i.saturating_sub(1))
+                            .unwrap_or(0);
+                        self.fm_select(idx, prev, cx);
+                    }
+                    return;
+                }
+                "enter" => {
+                    let idx = self.fm_active_pane;
+                    if let Some(row) = self.fm_panes[idx].selected_idx {
+                        self.fm_open_entry(idx, row, cx);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if ctrl && key.eq_ignore_ascii_case("k") {
             self.page = Page::Search;
             self.search_input.update(cx, |s, cx| s.focus(window, cx));
             cx.notify();
             return;
         }
-        if ctrl && key == "t" {
+        if ctrl && key.eq_ignore_ascii_case("t") {
             return self.new_tab(window, cx);
         }
-        if ctrl && key == "w" {
+        if ctrl && key.eq_ignore_ascii_case("w") {
             return self.close_tab(self.active_tab, window, cx);
         }
-        if ctrl && key == "p" {
+        if ctrl && key.eq_ignore_ascii_case("p") {
             return self.toggle_preview(cx);
         }
-        if ctrl && key == "e" {
+        if ctrl && key.eq_ignore_ascii_case("e") {
             return self.export_results_csv(cx);
         }
-        if ctrl && shift && key == "c" {
+        if ctrl && shift && key.eq_ignore_ascii_case("c") {
             return self.copy_all_visible_paths(cx);
         }
 

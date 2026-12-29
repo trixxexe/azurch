@@ -6,10 +6,73 @@ use std::io::Read;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Search,
+    Files,
     LargestFiles,
     RecentToday,
     Pinned,
     Settings,
+}
+
+#[derive(Debug, Clone)]
+pub struct FileClipboard {
+    pub path: String,
+    pub is_cut: bool,
+}
+
+#[derive(Debug, Clone)]
+pub enum FileOpModalKind {
+    NewFolder,
+    NewFile,
+    Rename {
+        target_path: String,
+        orig_name: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct ToastMessage {
+    pub text: String,
+    pub is_error: bool,
+    pub expires_at: std::time::Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct DriveStat {
+    pub root: String,
+    pub free_bytes: u64,
+    pub total_bytes: u64,
+}
+
+pub struct FmPane {
+    pub current_dir: String,
+    pub entries: Vec<azurch_core::file_ops::DirEntryInfo>,
+    pub selected_idx: Option<usize>,
+    pub history_back: Vec<String>,
+    pub history_fwd: Vec<String>,
+    pub show_hidden: bool,
+    pub sort_col: SortColumn,
+    pub sort_dir: SortDirection,
+    pub load_gen: u64,
+    pub error: Option<String>,
+    pub scroll: gpui_kit::UniformListScrollHandle,
+}
+
+impl FmPane {
+    pub fn new(initial_dir: String) -> Self {
+        Self {
+            current_dir: initial_dir,
+            entries: Vec::new(),
+            selected_idx: None,
+            history_back: Vec::new(),
+            history_fwd: Vec::new(),
+            show_hidden: false,
+            sort_col: SortColumn::Name,
+            sort_dir: SortDirection::Asc,
+            load_gen: 0,
+            error: None,
+            scroll: gpui_kit::UniformListScrollHandle::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,11 +121,11 @@ pub const SYNTAX_HINTS: [(&str, &str); 9] = [
     ("!/target/", "Exclude"),
 ];
 
-pub fn icon_for_entry(entry: &ResolvedEntry) -> &'static str {
-    if entry.is_dir {
+pub fn icon_for_name_ext(is_dir: bool, ext: &str) -> &'static str {
+    if is_dir {
         return "folder";
     }
-    match entry.extension.to_ascii_lowercase().as_str() {
+    match ext.to_ascii_lowercase().as_str() {
         "rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "cpp" | "h" | "hpp" | "cs"
         | "java" | "kt" | "swift" | "zig" | "toml" | "json" | "yaml" | "yml" | "sql" | "sh"
         | "ps1" | "html" | "css" => "file-code",
@@ -71,6 +134,10 @@ pub fn icon_for_entry(entry: &ResolvedEntry) -> &'static str {
         "png" | "jpg" | "jpeg" | "svg" | "webp" | "mp4" | "mkv" | "mov" | "gif" | "bmp" => "image",
         _ => "file",
     }
+}
+
+pub fn icon_for_entry(entry: &ResolvedEntry) -> &'static str {
+    icon_for_name_ext(entry.is_dir, &entry.extension)
 }
 
 pub fn is_image_ext(ext: &str) -> bool {

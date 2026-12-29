@@ -1,5 +1,5 @@
 use crate::index::FileId;
-use memchr::memmem;
+use crate::query::find_ascii_ci;
 use memmap2::Mmap;
 use rayon::prelude::*;
 use std::fs::File;
@@ -124,8 +124,7 @@ fn scan_single_file(
         return Vec::new();
     }
 
-    // Case-insensitive line-by-line scan using SIMD memmem on lowercased chunks.
-    let finder = memmem::Finder::new(needle_lower);
+    // Zero-allocation SIMD line-by-line scan directly on raw bytes.
     let mut results = Vec::new();
     let mut line_num = 1usize;
     let mut offset = 0usize;
@@ -138,17 +137,18 @@ fn scan_single_file(
         };
         let line_bytes = &bytes[offset..line_end];
 
-        if line_bytes.len() >= needle_lower.len() && line_bytes.len() <= 8192 {
+        if line_bytes.len() >= needle_lower.len()
+            && line_bytes.len() <= 8192
+            && find_ascii_ci(line_bytes, needle_lower).is_some()
+        {
             let line_str = String::from_utf8_lossy(line_bytes);
             let untrimmed = line_str.trim_end_matches('\r');
             let preview = untrimmed.trim();
-            let preview_low = preview.to_ascii_lowercase();
             let (target_col, target_end, source_str) =
-                if let Some(col) = finder.find(preview_low.as_bytes()) {
+                if let Some(col) = find_ascii_ci(preview.as_bytes(), needle_lower) {
                     (col, col + needle_lower.len(), preview)
                 } else {
-                    let full_low = untrimmed.to_ascii_lowercase();
-                    let Some(col) = finder.find(full_low.as_bytes()) else {
+                    let Some(col) = find_ascii_ci(untrimmed.as_bytes(), needle_lower) else {
                         offset = line_end + 1;
                         line_num += 1;
                         continue;

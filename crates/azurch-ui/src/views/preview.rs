@@ -65,7 +65,24 @@ impl AzurchApp {
                                 .on_click(cx.listener(|this, _, _, _| this.open_selected())),
                         )
                         .child(
-                            icon_btn("act-folder", "folder-open", false, p).on_click(
+                            toolbar_btn("act-browse", "folder-open", "Browse", false, false, p)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(row) =
+                                        this.selected_idx.and_then(|i| this.results.get(i))
+                                    {
+                                        let dir = if row.entry.is_dir {
+                                            row.entry.full_path.clone()
+                                        } else {
+                                            row.entry.parent_path.clone()
+                                        };
+                                        if !dir.is_empty() {
+                                            this.browse_folder_in_fm(dir, cx);
+                                        }
+                                    }
+                                })),
+                        )
+                        .child(
+                            icon_btn("act-folder", "folder", false, p).on_click(
                                 cx.listener(|this, _, _, _| this.open_selected_folder()),
                             ),
                         )
@@ -123,7 +140,8 @@ impl AzurchApp {
                         .child(meta_row("Modified", &format_timestamp(entry.modified_secs), p))
                         .child(meta_row("ID", &format!("0x{:X}", entry.frn), p))
                         .when_some(self.preview_sha256.as_ref(), |el, hash| {
-                            el.child(meta_row("SHA-256", &hash[..24], p))
+                            let short = hash.get(..24).unwrap_or(hash.as_str());
+                            el.child(meta_row("SHA-256", short, p))
                         }),
                 )
                 .when_some(self.preview_locks.as_ref(), |el, locks| {

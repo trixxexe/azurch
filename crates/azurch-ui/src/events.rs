@@ -84,9 +84,12 @@ impl AzurchApp {
             .iter()
             .map(PathBuf::from)
             .collect();
-        self.indexing_active = true;
-        self.status_note = "Rebuilding index...".to_string();
-        self.engine.rebuild_index(custom_roots);
+        if self.engine.rebuild_index(custom_roots) {
+            self.indexing_active = true;
+            self.status_note = "Rebuilding index...".to_string();
+        } else {
+            self.status_note = "Index rebuild already in progress".to_string();
+        }
         cx.notify();
     }
 
@@ -163,6 +166,13 @@ impl AzurchApp {
                             let _ = win_handle.update(cx, |_, window, cx| {
                                 app.search_input.update(cx, |s, cx| s.focus(window, cx));
                             });
+                        }
+
+                        if let Some(ref toast) = app.toast
+                            && std::time::Instant::now() >= toast.expires_at
+                        {
+                            app.toast = None;
+                            ui_dirty = true;
                         }
 
                         if need_search {

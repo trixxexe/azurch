@@ -117,6 +117,15 @@ impl FileIndex {
     }
 
     pub fn add_volume(&mut self, root_path: String, label: String, is_ntfs: bool) -> u16 {
+        if let Some(existing) = self
+            .volumes
+            .iter_mut()
+            .find(|v| v.root_path.eq_ignore_ascii_case(&root_path))
+        {
+            existing.label = label;
+            existing.is_ntfs = is_ntfs;
+            return existing.id;
+        }
         let id = u16::try_from(self.volumes.len()).expect("Azurch volume limit (u16::MAX) exceeded");
         self.volumes.push(VolumeInfo {
             id,

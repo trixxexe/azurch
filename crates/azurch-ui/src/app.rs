@@ -1,5 +1,8 @@
 use crate::settings::AzurchSettings;
-use crate::state::{Page, ResultRow, SearchTab, ViewMode};
+use crate::state::{
+    DriveStat, FileClipboard, FileOpModalKind, FmPane, Page, ResultRow, SearchTab, ToastMessage,
+    ViewMode,
+};
 use crate::theme::{AzurchPalette, PanelAnimator, UI_FONT};
 use azurch_core::content_search::ContentMatch;
 use azurch_core::query::{FilterPreset, SortColumn, SortDirection};
@@ -26,9 +29,18 @@ pub struct AzurchApp {
     pub(crate) active_tab: usize,
     pub(crate) search_input: Entity<InputState>,
     pub(crate) excl_input: Entity<InputState>,
+    pub(crate) fm_modal_input: Entity<InputState>,
     pub(crate) raw_query: String,
     pub(crate) preset: FilterPreset,
     pub(crate) folder_scope: Option<String>,
+    pub(crate) drive_filter: Option<String>,
+    pub(crate) fm_panes: [FmPane; 2],
+    pub(crate) fm_active_pane: usize,
+    pub(crate) fm_dual_pane: bool,
+    pub(crate) fm_clipboard: Option<FileClipboard>,
+    pub(crate) fm_modal: Option<FileOpModalKind>,
+    pub(crate) drive_stats: Vec<DriveStat>,
+    pub(crate) toast: Option<ToastMessage>,
     pub(crate) sort_col: SortColumn,
     pub(crate) sort_dir: SortDirection,
     pub(crate) show_suggest: bool,
@@ -96,6 +108,49 @@ impl AzurchApp {
             },
         );
 
+        let excl_sub = cx.subscribe_in(
+            &excl_input,
+            window,
+            |this, _state, event: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.add_exclusion_from_input(window, cx);
+                }
+            },
+        );
+
+        let fm_modal_input = cx.new(|cx| InputState::new(window, cx).placeholder("Enter name..."));
+        let fm_modal_sub = cx.subscribe_in(
+            &fm_modal_input,
+            window,
+            |this, _state, event: &InputEvent, _window, cx| {
+                if let InputEvent::PressEnter { .. } = event {
+                    this.fm_submit_modal(cx);
+                }
+            },
+        );
+
+        let roots = azurch_core::file_ops::list_available_roots();
+        let drive_stats: Vec<DriveStat> = roots
+            .iter()
+            .map(|r| {
+                let (free_bytes, total_bytes) =
+                    azurch_win32::get_drive_space(r).unwrap_or((0, 0));
+                DriveStat {
+                    root: r.clone(),
+                    free_bytes,
+                    total_bytes,
+                }
+            })
+            .collect();
+        let default_dir0 = dirs::home_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| roots.first().cloned())
+            .unwrap_or_else(|| ".".to_string());
+        let default_dir1 = roots
+            .get(1)
+            .cloned()
+            .unwrap_or_else(|| default_dir0.clone());
+
         search_input.update(cx, |state, cx| state.focus(window, cx));
         let initial_preview_w = if settings.show_preview {
             settings.preview_width
@@ -114,9 +169,18 @@ impl AzurchApp {
             active_tab: 0,
             search_input,
             excl_input,
+            fm_modal_input,
             raw_query: String::new(),
             preset: FilterPreset::All,
             folder_scope: None,
+            drive_filter: None,
+            fm_panes: [FmPane::new(default_dir0), FmPane::new(default_dir1)],
+            fm_active_pane: 0,
+            fm_dual_pane: false,
+            fm_clipboard: None,
+            fm_modal: None,
+            drive_stats,
+            toast: None,
             sort_col: SortColumn::Relevance,
             sort_dir: SortDirection::Desc,
             show_suggest: false,
@@ -149,7 +213,7 @@ impl AzurchApp {
             status_note: "Indexing...".to_string(),
             list_scroll: UniformListScrollHandle::new(),
             hotkey_rx,
-            _subscriptions: vec![sub],
+            _subscriptions: vec![sub, excl_sub, fm_modal_sub],
         };
 
         app.run_search(true, cx);
@@ -201,6 +265,8 @@ impl Render for AzurchApp {
                     .child(self.render_sidebar(cx))
                     .child(if self.page == Page::Settings {
                         self.render_settings_page(cx).into_any_element()
+                    } else if self.page == Page::Files {
+                        self.render_files_page(cx).into_any_element()
                     } else {
                         v_flex()
                             .flex_1()
@@ -228,6 +294,30 @@ impl Render for AzurchApp {
             .child(self.render_footer())
             .when(self.quick_look_open, |el| {
                 el.child(self.render_quick_look_modal(cx))
+            })
+            .when(self.fm_modal.is_some(), |el| {
+                el.child(self.render_fm_modal(cx))
+            })
+            .when_some(self.toast.as_ref(), |el, toast| {
+                el.child(
+                    div()
+                        .absolute()
+                        .bottom(px(36.0))
+                        .right(px(16.0))
+                        .px_3()
+                        .py_2()
+                        .rounded_sm()
+                        .bg(p.bg_elevated)
+                        .border_1()
+                        .border_color(if toast.is_error {
+                            p.text_primary
+                        } else {
+                            p.accent
+                        })
+                        .text_xs()
+                        .text_color(p.text_primary)
+                        .child(toast.text.clone()),
+                )
             })
     }
 }

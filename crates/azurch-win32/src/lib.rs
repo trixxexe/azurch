@@ -242,6 +242,8 @@ mod imp {
             .name("azurch-dwm".to_string())
             .spawn(move || {
                 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+                const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+                const DWMSBT_MAINWINDOW: i32 = 2; // Windows 11 Mica backdrop
                 let title = to_wide("Azurch");
                 unsafe {
                     if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr()))
@@ -254,10 +256,36 @@ mod imp {
                             (&value as *const i32).cast(),
                             std::mem::size_of::<i32>() as u32,
                         );
+                        let backdrop: i32 = DWMSBT_MAINWINDOW;
+                        let _ = DwmSetWindowAttribute(
+                            hwnd,
+                            DWMWA_SYSTEMBACKDROP_TYPE,
+                            (&backdrop as *const i32).cast(),
+                            std::mem::size_of::<i32>() as u32,
+                        );
                     }
                 }
             })
             .ok();
+    }
+
+    /// Returns `(free_bytes, total_bytes)` for a drive root (e.g. `C:\` or `D:\`).
+    pub fn get_drive_space(root: &str) -> Option<(u64, u64)> {
+        use windows::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+        let wide = to_wide(root);
+        let mut free_avail = 0u64;
+        let mut total = 0u64;
+        let mut free_total = 0u64;
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                PCWSTR(wide.as_ptr()),
+                Some(&mut free_avail),
+                Some(&mut total),
+                Some(&mut free_total),
+            )
+        }
+        .is_ok();
+        ok.then_some((free_total, total))
     }
 
     pub fn summon_azurch_window() {
@@ -530,6 +558,10 @@ mod imp {
     }
 
     pub fn set_window_dark_mode(_dark: bool) {}
+
+    pub fn get_drive_space(_root: &str) -> Option<(u64, u64)> {
+        None
+    }
 
     pub fn summon_azurch_window() {}
 

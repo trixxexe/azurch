@@ -143,33 +143,60 @@ impl AzurchApp {
             .unwrap_or_else(|| PathBuf::from("."));
         let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
         let out_path = dir.join(format!("azurch_export_{ts}.csv"));
-        let res = (|| -> std::io::Result<usize> {
-            let mut f = File::create(&out_path)?;
-            writeln!(f, "name,path,extension,size_bytes,modified")?;
-            for row in &self.results {
+        let rows: Vec<(String, String, String, u64, String)> = self
+            .results
+            .iter()
+            .map(|row| {
                 let e = &row.entry;
-                let esc_name = e.name.replace('"', "\"\"");
-                let esc_path = e.full_path.replace('"', "\"\"");
-                let esc_ext = e.extension.replace('"', "\"\"");
-                let mtime = format_timestamp(e.modified_secs);
-                writeln!(
-                    f,
-                    "\"{esc_name}\",\"{esc_path}\",\"{esc_ext}\",{},\"{mtime}\"",
-                    e.size
-                )?;
-            }
-            f.flush()?;
-            Ok(self.results.len())
-        })();
-        match res {
-            Ok(count) => {
-                let p_str = out_path.to_string_lossy().into_owned();
-                cx.write_to_clipboard(ClipboardItem::new_string(p_str.clone()));
-                self.status_note = format!("Exported {count} rows -> {p_str}");
-            }
-            Err(err) => self.status_note = format!("CSV export failed: {err}"),
-        }
+                (
+                    e.name.clone(),
+                    e.full_path.clone(),
+                    e.extension.clone(),
+                    e.size,
+                    format_timestamp(e.modified_secs),
+                )
+            })
+            .collect();
+        self.status_note = format!("Exporting {} rows...", rows.len());
         cx.notify();
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn({
+                    let path = out_path.clone();
+                    async move {
+                        let f = File::create(&path)?;
+                        let mut w = std::io::BufWriter::with_capacity(64 * 1024, f);
+                        writeln!(w, "name,path,extension,size_bytes,modified")?;
+                        for (name, full_path, ext, size, mtime) in &rows {
+                            let esc_name = name.replace('"', "\"\"");
+                            let esc_path = full_path.replace('"', "\"\"");
+                            let esc_ext = ext.replace('"', "\"\"");
+                            writeln!(
+                                w,
+                                "\"{esc_name}\",\"{esc_path}\",\"{esc_ext}\",{size},\"{mtime}\""
+                            )?;
+                        }
+                        w.flush()?;
+                        Ok::<usize, std::io::Error>(rows.len())
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                match res {
+                    Ok(count) => {
+                        let p_str = out_path.to_string_lossy().into_owned();
+                        cx.write_to_clipboard(ClipboardItem::new_string(p_str.clone()));
+                        app.status_note = format!("Exported {count} rows -> {p_str}");
+                    }
+                    Err(err) => app.status_note = format!("CSV export failed: {err}"),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn set_theme(

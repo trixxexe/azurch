@@ -1,0 +1,381 @@
+use crate::app::AzurchApp;
+use crate::state::{FileClipboard, FileOpModalKind, Page, ToastMessage};
+use azurch_core::file_ops::{
+    copy_entry, create_directory, create_file, list_directory, move_entry, rename_entry,
+};
+use azurch_core::query::{SortColumn, SortDirection};
+use gpui_kit::{Context, ScrollStrategy, Window};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+impl AzurchApp {
+    pub(crate) fn show_toast(&mut self, text: impl Into<String>, is_error: bool, cx: &mut Context<Self>) {
+        let msg = text.into();
+        self.status_note = msg.clone();
+        self.toast = Some(ToastMessage {
+            text: msg,
+            is_error,
+            expires_at: Instant::now() + Duration::from_millis(2800),
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fm_navigate(
+        &mut self,
+        pane_idx: usize,
+        path: String,
+        push_history: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(pane) = self.fm_panes.get_mut(pane_idx) else {
+            return;
+        };
+        if push_history && !pane.current_dir.is_empty() && pane.current_dir != path {
+            let prev = pane.current_dir.clone();
+            pane.history_back.push(prev);
+            if pane.history_back.len() > 64 {
+                pane.history_back.remove(0);
+            }
+            pane.history_fwd.clear();
+        }
+        pane.current_dir = path.clone();
+        pane.error = None;
+        pane.load_gen = pane.load_gen.wrapping_add(1);
+        let req_gen = pane.load_gen;
+        let sort_col = pane.sort_col;
+        let sort_dir = pane.sort_dir;
+        let show_hidden = pane.show_hidden;
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    list_directory(Path::new(&path), sort_col, sort_dir, show_hidden)
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| {
+                let Some(p) = app.fm_panes.get_mut(pane_idx) else {
+                    return;
+                };
+                if p.load_gen != req_gen {
+                    return;
+                }
+                match res {
+                    Ok(entries) => {
+                        p.entries = entries;
+                        p.error = None;
+                        if p.entries.is_empty() {
+                            p.selected_idx = None;
+                        } else {
+                            p.selected_idx = Some(0);
+                            p.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                        }
+                    }
+                    Err(e) => {
+                        p.entries.clear();
+                        p.selected_idx = None;
+                        p.error = Some(e.to_string());
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(crate) fn fm_refresh_all(&mut self, cx: &mut Context<Self>) {
+        let dir0 = self.fm_panes[0].current_dir.clone();
+        self.fm_navigate(0, dir0, false, cx);
+        if self.fm_dual_pane {
+            let dir1 = self.fm_panes[1].current_dir.clone();
+            self.fm_navigate(1, dir1, false, cx);
+        }
+    }
+
+    pub(crate) fn fm_go_back(&mut self, cx: &mut Context<Self>) {
+        let idx = self.fm_active_pane;
+        if let Some(prev) = self.fm_panes[idx].history_back.pop() {
+            let cur = self.fm_panes[idx].current_dir.clone();
+            self.fm_panes[idx].history_fwd.push(cur);
+            self.fm_navigate(idx, prev, false, cx);
+        }
+    }
+
+    pub(crate) fn fm_go_forward(&mut self, cx: &mut Context<Self>) {
+        let idx = self.fm_active_pane;
+        if let Some(next) = self.fm_panes[idx].history_fwd.pop() {
+            let cur = self.fm_panes[idx].current_dir.clone();
+            self.fm_panes[idx].history_back.push(cur);
+            self.fm_navigate(idx, next, false, cx);
+        }
+    }
+
+    pub(crate) fn fm_go_up(&mut self, cx: &mut Context<Self>) {
+        let idx = self.fm_active_pane;
+        let cur = self.fm_panes[idx].current_dir.clone();
+        if let Some(parent) = Path::new(&cur).parent() {
+            let p_str = parent.to_string_lossy().into_owned();
+            if !p_str.is_empty() && p_str != cur {
+                self.fm_navigate(idx, p_str, true, cx);
+            }
+        }
+    }
+
+    pub(crate) fn fm_toggle_sort(&mut self, pane_idx: usize, col: SortColumn, cx: &mut Context<Self>) {
+        let pane = &mut self.fm_panes[pane_idx];
+        if pane.sort_col == col {
+            pane.sort_dir = match pane.sort_dir {
+                SortDirection::Asc => SortDirection::Desc,
+                SortDirection::Desc => SortDirection::Asc,
+            };
+        } else {
+            pane.sort_col = col;
+            pane.sort_dir = match col {
+                SortColumn::Size | SortColumn::Modified => SortDirection::Desc,
+                _ => SortDirection::Asc,
+            };
+        }
+        let dir = pane.current_dir.clone();
+        self.fm_navigate(pane_idx, dir, false, cx);
+    }
+
+    pub(crate) fn fm_toggle_hidden(&mut self, cx: &mut Context<Self>) {
+        let idx = self.fm_active_pane;
+        self.fm_panes[idx].show_hidden = !self.fm_panes[idx].show_hidden;
+        let dir = self.fm_panes[idx].current_dir.clone();
+        self.fm_navigate(idx, dir, false, cx);
+    }
+
+    pub(crate) fn fm_select(&mut self, pane_idx: usize, row_idx: usize, cx: &mut Context<Self>) {
+        self.fm_active_pane = pane_idx;
+        if let Some(pane) = self.fm_panes.get_mut(pane_idx)
+            && row_idx < pane.entries.len()
+        {
+            pane.selected_idx = Some(row_idx);
+            pane.scroll.scroll_to_item(row_idx, ScrollStrategy::Top);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn fm_open_entry(&mut self, pane_idx: usize, row_idx: usize, cx: &mut Context<Self>) {
+        let Some(entry) = self
+            .fm_panes
+            .get(pane_idx)
+            .and_then(|p| p.entries.get(row_idx))
+            .cloned()
+        else {
+            return;
+        };
+        if entry.is_dir {
+            self.fm_navigate(pane_idx, entry.full_path, true, cx);
+        } else {
+            let _ = azurch_win32::open_file(&entry.full_path);
+        }
+    }
+
+    pub(crate) fn browse_folder_in_fm(&mut self, dir: String, cx: &mut Context<Self>) {
+        self.page = Page::Files;
+        self.fm_navigate(self.fm_active_pane, dir, true, cx);
+    }
+
+    pub(crate) fn fm_copy_selected(&mut self, cx: &mut Context<Self>) {
+        let pane = &self.fm_panes[self.fm_active_pane];
+        if let Some(entry) = pane.selected_idx.and_then(|i| pane.entries.get(i)) {
+            let name = entry.name.clone();
+            self.fm_clipboard = Some(FileClipboard {
+                path: entry.full_path.clone(),
+                is_cut: false,
+            });
+            self.show_toast(format!("Copied \"{name}\" to clipboard"), false, cx);
+        }
+    }
+
+    pub(crate) fn fm_cut_selected(&mut self, cx: &mut Context<Self>) {
+        let pane = &self.fm_panes[self.fm_active_pane];
+        if let Some(entry) = pane.selected_idx.and_then(|i| pane.entries.get(i)) {
+            let name = entry.name.clone();
+            self.fm_clipboard = Some(FileClipboard {
+                path: entry.full_path.clone(),
+                is_cut: true,
+            });
+            self.show_toast(format!("Cut \"{name}\" — ready to paste"), false, cx);
+        }
+    }
+
+    pub(crate) fn fm_paste(&mut self, cx: &mut Context<Self>) {
+        let Some(clip) = self.fm_clipboard.clone() else {
+            self.show_toast("Clipboard is empty", true, cx);
+            return;
+        };
+        let dst_dir = self.fm_panes[self.fm_active_pane].current_dir.clone();
+        let eng = Arc::clone(&self.engine);
+        let op_label = if clip.is_cut { "Moving" } else { "Copying" };
+        self.show_toast(format!("{op_label}..."), false, cx);
+
+        cx.spawn(async move |this, cx| {
+            let src_path = PathBuf::from(&clip.path);
+            let dst_path = PathBuf::from(&dst_dir);
+            let is_cut = clip.is_cut;
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let result = if is_cut {
+                        move_entry(&src_path, &dst_path)
+                    } else {
+                        copy_entry(&src_path, &dst_path)
+                    };
+                    if let Ok(ref created) = result {
+                        if is_cut {
+                            eng.mark_path_deleted(&src_path);
+                        }
+                        eng.upsert_single_path(created);
+                    }
+                    result
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(dest) => {
+                    if is_cut {
+                        app.fm_clipboard = None;
+                    }
+                    let name = dest
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| dest.to_string_lossy().into_owned());
+                    let verb = if is_cut { "Moved" } else { "Copied" };
+                    app.show_toast(format!("{verb} {name}"), false, cx);
+                    app.fm_refresh_all(cx);
+                }
+                Err(e) => app.show_toast(format!("Paste failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn fm_trash_selected(&mut self, cx: &mut Context<Self>) {
+        let pane_idx = self.fm_active_pane;
+        let Some(entry) = self.fm_panes[pane_idx]
+            .selected_idx
+            .and_then(|i| self.fm_panes[pane_idx].entries.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        let eng = Arc::clone(&self.engine);
+        let path_str = entry.full_path.clone();
+        let name = entry.name.clone();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let r = azurch_win32::move_to_recycle_bin(&path_str);
+                    if r.is_ok() {
+                        eng.mark_path_deleted(Path::new(&path_str));
+                    }
+                    r
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(()) => {
+                    app.show_toast(format!("Moved {name} to Trash"), false, cx);
+                    app.fm_refresh_all(cx);
+                }
+                Err(e) => app.show_toast(format!("Trash failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn fm_open_modal(
+        &mut self,
+        kind: FileOpModalKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let initial = match &kind {
+            FileOpModalKind::NewFolder => "New Folder".to_string(),
+            FileOpModalKind::NewFile => "untitled.txt".to_string(),
+            FileOpModalKind::Rename { orig_name, .. } => orig_name.clone(),
+        };
+        self.fm_modal = Some(kind);
+        self.fm_modal_input.update(cx, |s, cx| {
+            s.set_value(initial, window, cx);
+            s.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn fm_close_modal(&mut self, cx: &mut Context<Self>) {
+        self.fm_modal = None;
+        cx.notify();
+    }
+
+    pub(crate) fn fm_submit_modal(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.fm_modal.take() else {
+            return;
+        };
+        let input_val = self.fm_modal_input.read(cx).value().trim().to_string();
+        if input_val.is_empty() {
+            self.show_toast("Name cannot be empty", true, cx);
+            return;
+        }
+        let parent_dir = self.fm_panes[self.fm_active_pane].current_dir.clone();
+        let eng = Arc::clone(&self.engine);
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    match &kind {
+                        FileOpModalKind::NewFolder => {
+                            let created = create_directory(Path::new(&parent_dir), &input_val)?;
+                            eng.upsert_single_path(&created);
+                            Ok::<String, anyhow::Error>(format!("Created folder {input_val}"))
+                        }
+                        FileOpModalKind::NewFile => {
+                            let created = create_file(Path::new(&parent_dir), &input_val)?;
+                            eng.upsert_single_path(&created);
+                            Ok(format!("Created file {input_val}"))
+                        }
+                        FileOpModalKind::Rename { target_path, .. } => {
+                            let old = PathBuf::from(target_path);
+                            let renamed = rename_entry(&old, &input_val)?;
+                            eng.mark_path_deleted(&old);
+                            eng.upsert_single_path(&renamed);
+                            Ok(format!("Renamed to {input_val}"))
+                        }
+                    }
+                })
+                .await;
+
+            let _ = this.update(cx, |app, cx| match res {
+                Ok(msg) => {
+                    app.show_toast(msg, false, cx);
+                    app.fm_refresh_all(cx);
+                }
+                Err(e) => app.show_toast(format!("Operation failed: {e}"), true, cx),
+            });
+        })
+        .detach();
+    }
+
+    pub(crate) fn fm_open_rename_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = &self.fm_panes[self.fm_active_pane];
+        if let Some(entry) = pane.selected_idx.and_then(|i| pane.entries.get(i)) {
+            let target_path = entry.full_path.clone();
+            let orig_name = entry.name.clone();
+            self.fm_open_modal(
+                FileOpModalKind::Rename {
+                    target_path,
+                    orig_name,
+                },
+                window,
+                cx,
+            );
+        }
+    }
+}

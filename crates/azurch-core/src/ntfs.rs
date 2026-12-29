@@ -432,7 +432,10 @@ mod imp {
                 )
             };
             let returned_len = returned as usize;
-            if ok.is_err() || returned_len <= 8 || returned_len > buffer.len() {
+            if let Err(err) = ok {
+                bail!("FSCTL_READ_USN_JOURNAL failed during catch-up: {err}");
+            }
+            if returned_len <= 8 || returned_len > buffer.len() {
                 break;
             }
             let next_usn = i64::from_le_bytes(buffer[0..8].try_into().unwrap());
