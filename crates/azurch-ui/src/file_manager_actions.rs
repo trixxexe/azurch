@@ -68,10 +68,14 @@ impl AzurchApp {
                     Ok(entries) => {
                         p.entries = entries;
                         p.error = None;
+                        p.selected_set.clear();
                         if p.entries.is_empty() {
                             p.selected_idx = None;
+                            p.selection_anchor = None;
                         } else {
                             p.selected_idx = Some(0);
+                            p.selected_set.insert(0);
+                            p.selection_anchor = Some(0);
                             p.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                     }
@@ -250,119 +254,174 @@ impl AzurchApp {
         self.fm_navigate(self.fm_active_pane, dir, true, cx);
     }
 
-    pub(crate) fn fm_copy_selected(&mut self, cx: &mut Context<Self>) {
+    fn fm_selected_paths(&self) -> Vec<(String, String)> {
         let pane = &self.fm_panes[self.fm_active_pane];
-        if let Some(entry) = pane.selected_idx.and_then(|i| pane.entries.get(i)) {
-            let name = entry.name.clone();
-            self.fm_clipboard = Some(FileClipboard {
-                path: entry.full_path.clone(),
-                is_cut: false,
-            });
-            self.show_toast(format!("Copied \"{name}\" to clipboard"), false, cx);
+        if !pane.selected_set.is_empty() {
+            pane.selected_set
+                .iter()
+                .filter_map(|&i| pane.entries.get(i))
+                .map(|e| (e.full_path.clone(), e.name.clone()))
+                .collect()
+        } else if let Some(e) = pane.selected_idx.and_then(|i| pane.entries.get(i)) {
+            vec![(e.full_path.clone(), e.name.clone())]
+        } else {
+            Vec::new()
         }
+    }
+
+    pub(crate) fn fm_copy_selected(&mut self, cx: &mut Context<Self>) {
+        let items = self.fm_selected_paths();
+        if items.is_empty() {
+            return;
+        }
+        let label = if items.len() == 1 {
+            format!("Copied \"{}\" to clipboard", items[0].1)
+        } else {
+            format!("Copied {} items to clipboard", items.len())
+        };
+        self.fm_clipboard = Some(FileClipboard {
+            paths: items.into_iter().map(|(p, _)| p).collect(),
+            is_cut: false,
+        });
+        self.show_toast(label, false, cx);
     }
 
     pub(crate) fn fm_cut_selected(&mut self, cx: &mut Context<Self>) {
-        let pane = &self.fm_panes[self.fm_active_pane];
-        if let Some(entry) = pane.selected_idx.and_then(|i| pane.entries.get(i)) {
-            let name = entry.name.clone();
-            self.fm_clipboard = Some(FileClipboard {
-                path: entry.full_path.clone(),
-                is_cut: true,
-            });
-            self.show_toast(format!("Cut \"{name}\" — ready to paste"), false, cx);
+        let items = self.fm_selected_paths();
+        if items.is_empty() {
+            return;
         }
+        let label = if items.len() == 1 {
+            format!("Cut \"{}\" — ready to paste", items[0].1)
+        } else {
+            format!("Cut {} items — ready to paste", items.len())
+        };
+        self.fm_clipboard = Some(FileClipboard {
+            paths: items.into_iter().map(|(p, _)| p).collect(),
+            is_cut: true,
+        });
+        self.show_toast(label, false, cx);
     }
 
     pub(crate) fn fm_paste(&mut self, cx: &mut Context<Self>) {
+        let dst_dir = self.fm_panes[self.fm_active_pane].current_dir.clone();
+        self.fm_paste_into(dst_dir, cx);
+    }
+
+    pub(crate) fn fm_paste_into(&mut self, dst_dir: String, cx: &mut Context<Self>) {
         let Some(clip) = self.fm_clipboard.clone() else {
             self.show_toast("Clipboard is empty", true, cx);
             return;
         };
-        let dst_dir = self.fm_panes[self.fm_active_pane].current_dir.clone();
+        if clip.paths.is_empty() {
+            return;
+        }
         let eng = Arc::clone(&self.engine);
         let op_label = if clip.is_cut { "Moving" } else { "Copying" };
-        self.show_toast(format!("{op_label}..."), false, cx);
+        self.show_toast(format!("{op_label} {} item(s)...", clip.paths.len()), false, cx);
 
         cx.spawn(async move |this, cx| {
-            let src_path = PathBuf::from(&clip.path);
             let dst_path = PathBuf::from(&dst_dir);
             let is_cut = clip.is_cut;
+            let paths = clip.paths;
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let result = if is_cut {
-                        move_entry(&src_path, &dst_path)
-                    } else {
-                        copy_entry(&src_path, &dst_path)
-                    };
-                    if let Ok(ref created) = result {
-                        if is_cut {
-                            eng.mark_path_deleted(&src_path);
+                    let mut ok = 0usize;
+                    let mut last_err: Option<anyhow::Error> = None;
+                    let mut undos = Vec::new();
+                    for p_str in paths {
+                        let src_path = PathBuf::from(&p_str);
+                        let old_parent = src_path
+                            .parent()
+                            .map(|p| p.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        let step = if is_cut {
+                            move_entry(&src_path, &dst_path)
+                        } else {
+                            copy_entry(&src_path, &dst_path)
+                        };
+                        match step {
+                            Ok(created) => {
+                                if is_cut {
+                                    eng.mark_path_deleted(&src_path);
+                                    if !old_parent.is_empty() {
+                                        undos.push(UndoAction::Move {
+                                            old_parent,
+                                            new_path: created.to_string_lossy().into_owned(),
+                                        });
+                                    }
+                                }
+                                eng.upsert_single_path(&created);
+                                ok += 1;
+                            }
+                            Err(e) => last_err = Some(e),
                         }
-                        eng.upsert_single_path(created);
                     }
-                    result
+                    (ok, undos, last_err)
                 })
                 .await;
 
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(dest) => {
-                    if is_cut {
-                        if let Some(old_parent) = Path::new(&clip.path).parent() {
-                            app.fm_undo_stack.push(UndoAction::Move {
-                                old_parent: old_parent.to_string_lossy().into_owned(),
-                                new_path: dest.to_string_lossy().into_owned(),
-                            });
-                            if app.fm_undo_stack.len() > 20 {
-                                app.fm_undo_stack.remove(0);
-                            }
-                        }
+            let _ = this.update(cx, |app, cx| {
+                let (ok, undos, last_err) = res;
+                if is_cut && ok > 0 {
+                    for u in undos {
+                        app.fm_undo_stack.push(u);
+                    }
+                    if app.fm_undo_stack.len() > 20 {
+                        let drop_n = app.fm_undo_stack.len() - 20;
+                        app.fm_undo_stack.drain(..drop_n);
+                    }
+                    if last_err.is_none() {
                         app.fm_clipboard = None;
                     }
-                    let name = dest
-                        .file_name()
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| dest.to_string_lossy().into_owned());
-                    let verb = if is_cut { "Moved" } else { "Copied" };
-                    app.show_toast(format!("{verb} {name}"), false, cx);
-                    app.fm_refresh_all(cx);
                 }
-                Err(e) => app.show_toast(format!("Paste failed: {e}"), true, cx),
+                if let Some(err) = last_err {
+                    app.show_toast(format!("Pasted {ok}, error: {err}"), true, cx);
+                } else {
+                    let verb = if is_cut { "Moved" } else { "Copied" };
+                    app.show_toast(format!("{verb} {ok} item(s)"), false, cx);
+                }
+                app.fm_refresh_all(cx);
             });
         })
         .detach();
     }
 
     pub(crate) fn fm_trash_selected(&mut self, cx: &mut Context<Self>) {
-        let pane_idx = self.fm_active_pane;
-        let Some(entry) = self.fm_panes[pane_idx]
-            .selected_idx
-            .and_then(|i| self.fm_panes[pane_idx].entries.get(i))
-            .cloned()
-        else {
+        let items = self.fm_selected_paths();
+        if items.is_empty() {
             return;
-        };
+        }
         let eng = Arc::clone(&self.engine);
-        let path_str = entry.full_path.clone();
-        let name = entry.name.clone();
+        let total = items.len();
+        self.show_toast(format!("Moving {total} item(s) to Trash..."), false, cx);
         cx.spawn(async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let r = azurch_win32::move_to_recycle_bin(&path_str);
-                    if r.is_ok() {
-                        eng.mark_path_deleted(Path::new(&path_str));
+                    let mut ok = 0usize;
+                    let mut last_err: Option<anyhow::Error> = None;
+                    for (path_str, _) in items {
+                        match azurch_win32::move_to_recycle_bin(&path_str) {
+                            Ok(()) => {
+                                eng.mark_path_deleted(Path::new(&path_str));
+                                ok += 1;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
                     }
-                    r
+                    (ok, last_err)
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| match res {
-                Ok(()) => {
-                    app.show_toast(format!("Moved {name} to Trash"), false, cx);
-                    app.fm_refresh_all(cx);
+            let _ = this.update(cx, |app, cx| {
+                let (ok, last_err) = res;
+                if let Some(err) = last_err {
+                    app.show_toast(format!("Trashed {ok}/{total}, error: {err}"), true, cx);
+                } else {
+                    app.show_toast(format!("Moved {ok} item(s) to Trash"), false, cx);
                 }
-                Err(e) => app.show_toast(format!("Trash failed: {e}"), true, cx),
+                app.fm_refresh_all(cx);
             });
         })
         .detach();

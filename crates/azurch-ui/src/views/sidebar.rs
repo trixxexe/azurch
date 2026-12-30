@@ -157,6 +157,7 @@ impl AzurchApp {
                                             this.folder_scope = Some(target.clone());
                                             this.drive_filter = None;
                                             this.page = Page::Search;
+                                            this.sync_active_tab();
                                             this.run_search(true, cx);
                                         }
                                     }))
@@ -211,6 +212,7 @@ impl AzurchApp {
                                             this.drive_filter = Some(root.clone());
                                             this.folder_scope = None;
                                             this.page = Page::Search;
+                                            this.sync_active_tab();
                                             this.run_search(true, cx);
                                         }
                                     }))

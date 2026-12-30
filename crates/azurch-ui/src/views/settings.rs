@@ -425,11 +425,19 @@ impl AzurchApp {
                                                                     "Up to date ({cur})"
                                                                 ));
                                                                 app.update_url = None;
+                                                                app.available_update = None;
                                                             } else {
                                                                 app.update_status = Some(format!(
                                                                     "Update available: {tag}"
                                                                 ));
-                                                                app.update_url = Some(url);
+                                                                app.update_url = Some(url.clone());
+                                                                app.available_update = Some(
+                                                                    crate::state::UpdateInfo {
+                                                                        tag,
+                                                                        html_url: url,
+                                                                    },
+                                                                );
+                                                                app.update_banner_dismissed = false;
                                                             }
                                                         }
                                                         Ok(None) => {

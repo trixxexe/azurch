@@ -140,6 +140,9 @@ impl AzurchApp {
                             .await;
                         if !updates.is_empty() {
                             let _ = this.update(cx, |app, cx| {
+                                if app.search_gen != request_gen {
+                                    return;
+                                }
                                 let map: HashMap<FileId, (u64, i64)> =
                                     updates.into_iter().map(|(id, s, m)| (id, (s, m))).collect();
                                 for row in &mut app.results {
@@ -189,9 +192,13 @@ impl AzurchApp {
 
                 if app.results.is_empty() {
                     app.selected_idx = None;
+                    app.selected_set.clear();
+                    app.selection_anchor = None;
                     app.preview_text = None;
                     app.preview_sha256 = None;
                     app.preview_locks = None;
+                    app.preview_dir_size = None;
+                    app.preview_image_dims = None;
                     app.preview_gen = app.preview_gen.wrapping_add(1);
                     app.hash_gen.fetch_add(1, Ordering::Relaxed);
                     app.locks_gen = app.locks_gen.wrapping_add(1);
@@ -202,6 +209,9 @@ impl AzurchApp {
                         .position(|r| r.entry.full_path == prev_path)
                     {
                         app.selected_idx = Some(found_ix);
+                        app.selected_set.clear();
+                        app.selected_set.insert(found_ix);
+                        app.selection_anchor = Some(found_ix);
                     } else {
                         app.select_index(0, cx);
                     }

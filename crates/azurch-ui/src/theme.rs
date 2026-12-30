@@ -222,7 +222,16 @@ impl PanelAnimator {
     }
 
     pub fn animate_to(&mut self, target: f32) {
-        if (self.value - target).abs() < 0.5 {
+        if (self.to - target).abs() < 0.001 && self.start.is_some() {
+            return;
+        }
+        if (self.value - target).abs() < 0.5 && (target > 1.0) {
+            self.value = target;
+            self.to = target;
+            self.start = None;
+            return;
+        }
+        if (self.value - target).abs() < 0.005 && target <= 1.0 {
             self.value = target;
             self.to = target;
             self.start = None;
@@ -231,6 +240,10 @@ impl PanelAnimator {
         self.from = self.value;
         self.to = target;
         self.start = Some(Instant::now());
+    }
+
+    pub fn target(&self) -> f32 {
+        self.to
     }
 
     pub fn tick(&mut self) -> bool {

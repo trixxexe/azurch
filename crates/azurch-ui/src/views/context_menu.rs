@@ -78,6 +78,12 @@ impl AzurchApp {
                             cx.stop_propagation();
                         }),
                     )
+                    .on_mouse_up(
+                        MouseButton::Left,
+                        cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        }),
+                    )
                     .child(item("ctx-open", "external-link", "Open").on_click(cx.listener(
                         {
                             let path = menu.path.clone();
@@ -217,32 +223,51 @@ impl AzurchApp {
                     .child(item("ctx-copy", "copy", "Copy").on_click(cx.listener({
                         let path = menu.path.clone();
                         let name = menu.name.clone();
+                        let from_fm = menu.from_fm;
                         move |this, _, _, cx| {
                             this.context_menu = None;
-                            this.fm_clipboard = Some(FileClipboard {
-                                path: path.clone(),
-                                is_cut: false,
-                            });
-                            this.show_toast(format!("Copied \"{name}\""), false, cx);
+                            if from_fm {
+                                this.fm_copy_selected(cx);
+                            } else {
+                                this.fm_clipboard = Some(FileClipboard {
+                                    paths: vec![path.clone()],
+                                    is_cut: false,
+                                });
+                                this.show_toast(format!("Copied \"{name}\""), false, cx);
+                            }
                         }
                     })))
                     .child(item("ctx-cut", "scissors", "Cut").on_click(cx.listener({
                         let path = menu.path.clone();
                         let name = menu.name.clone();
+                        let from_fm = menu.from_fm;
                         move |this, _, _, cx| {
                             this.context_menu = None;
-                            this.fm_clipboard = Some(FileClipboard {
-                                path: path.clone(),
-                                is_cut: true,
-                            });
-                            this.show_toast(format!("Cut \"{name}\""), false, cx);
+                            if from_fm {
+                                this.fm_cut_selected(cx);
+                            } else {
+                                this.fm_clipboard = Some(FileClipboard {
+                                    paths: vec![path.clone()],
+                                    is_cut: true,
+                                });
+                                this.show_toast(format!("Cut \"{name}\""), false, cx);
+                            }
                         }
                     })))
                     .when(has_clip, |el| {
+                        let dst = if menu.is_dir {
+                            menu.path.clone()
+                        } else {
+                            menu.parent_path.clone()
+                        };
                         el.child(item("ctx-paste", "clipboard", "Paste Here").on_click(cx.listener(
                             move |this, _, _, cx| {
                                 this.context_menu = None;
-                                this.fm_paste(cx);
+                                if !dst.is_empty() {
+                                    this.fm_paste_into(dst.clone(), cx);
+                                } else {
+                                    this.fm_paste(cx);
+                                }
                             },
                         )))
                     })
@@ -290,12 +315,15 @@ impl AzurchApp {
                             ),
                         )
                     })
-                    .child(item("ctx-locks", "lock", "Check Locks").on_click(cx.listener(
+                    .child(item("ctx-locks", "lock", "Check Locks").on_click(cx.listener({
+                        let path = menu.path.clone();
+                        let name = menu.name.clone();
+                        let from_fm = menu.from_fm;
                         move |this, _, _, cx| {
                             this.context_menu = None;
-                            this.check_selected_locks(cx);
-                        },
-                    )))
+                            this.check_locks_for_path(path.clone(), name.clone(), from_fm, cx);
+                        }
+                    })))
                     .child(div().h(px(1.0)).my_1().bg(p.border_subtle))
                     .child(item("ctx-trash", "trash", "Move to Trash").on_click(cx.listener(
                         {

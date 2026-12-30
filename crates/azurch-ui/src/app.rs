@@ -174,6 +174,23 @@ impl AzurchApp {
         let bulk_replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace..."));
         let bulk_prefix_input = cx.new(|cx| InputState::new(window, cx).placeholder("Prefix..."));
         let bulk_suffix_input = cx.new(|cx| InputState::new(window, cx).placeholder("Suffix..."));
+        let bulk_subs: Vec<Subscription> = [
+            &bulk_find_input,
+            &bulk_replace_input,
+            &bulk_prefix_input,
+            &bulk_suffix_input,
+        ]
+        .into_iter()
+        .map(|inp| {
+            cx.subscribe_in(inp, window, |this, _state, event: &InputEvent, _window, cx| {
+                match event {
+                    InputEvent::Change => cx.notify(),
+                    InputEvent::PressEnter { .. } => this.fm_submit_modal(cx),
+                    _ => {}
+                }
+            })
+        })
+        .collect();
         let fm_path_sub = cx.subscribe_in(
             &fm_path_input,
             window,
@@ -245,6 +262,9 @@ impl AzurchApp {
         let is_elevated = azurch_win32::is_elevated();
         let onboarding_open = !settings.onboarding_done;
         let onboarding_anim = PanelAnimator::new(if onboarding_open { 1.0 } else { 0.0 });
+
+        let mut subscriptions = vec![sub, excl_sub, fm_modal_sub, fm_path_sub];
+        subscriptions.extend(bulk_subs);
 
         let mut app = Self {
             engine,
@@ -333,7 +353,7 @@ impl AzurchApp {
             list_scroll: UniformListScrollHandle::new(),
             hotkey_rx,
             tray_rx,
-            _subscriptions: vec![sub, excl_sub, fm_modal_sub, fm_path_sub],
+            _subscriptions: subscriptions,
         };
 
         app.run_search(true, cx);
@@ -455,10 +475,6 @@ impl Render for AzurchApp {
                     if this.dragging_splitter {
                         this.dragging_splitter = false;
                         this.settings.save();
-                        cx.notify();
-                    }
-                    if this.context_menu.is_some() {
-                        this.context_menu = None;
                         cx.notify();
                     }
                 }),

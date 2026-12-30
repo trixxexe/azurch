@@ -10,7 +10,32 @@ use gpui_kit::*;
 impl AzurchApp {
     pub(crate) fn render_quick_look_modal(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = self.palette;
-        let selected = self.selected_idx.and_then(|i| self.results.get(i));
+        let selected: Option<(String, String, String, u64, bool)> = if self.page == crate::state::Page::Files {
+            let pane = &self.fm_panes[self.fm_active_pane];
+            pane.selected_idx
+                .and_then(|i| pane.entries.get(i))
+                .map(|e| {
+                    (
+                        e.name.clone(),
+                        e.full_path.clone(),
+                        e.extension.clone(),
+                        e.size,
+                        e.is_dir,
+                    )
+                })
+        } else {
+            self.selected_idx
+                .and_then(|i| self.results.get(i))
+                .map(|r| {
+                    (
+                        r.entry.name.clone(),
+                        r.entry.full_path.clone(),
+                        r.entry.extension.clone(),
+                        r.entry.size,
+                        r.entry.is_dir,
+                    )
+                })
+        };
 
         let alpha = self.quick_look_anim.value.clamp(0.0, 1.0);
         div()
@@ -40,10 +65,11 @@ impl AzurchApp {
                     .on_click(cx.listener(|_, _, _, cx| {
                         cx.stop_propagation();
                     }))
-                    .when_some(selected, |el, row| {
-                        let entry = &row.entry;
-                        let is_img = !entry.is_dir && is_image_ext(&entry.extension);
-                        let display_path = middle_truncate_path(&entry.full_path, 72);
+                    .when_some(selected, |el, (name, full_path, ext, size, is_dir)| {
+                        let is_img = !is_dir && is_image_ext(&ext);
+                        let display_path = middle_truncate_path(&full_path, 72);
+                        let open_path = full_path.clone();
+                        let reveal_path = full_path.clone();
                         el.child(
                             h_flex()
                                 .px_4()
@@ -64,7 +90,7 @@ impl AzurchApp {
                                                 .text_color(p.text_primary)
                                                 .whitespace_nowrap()
                                                 .truncate()
-                                                .child(entry.name.clone()),
+                                                .child(name),
                                         )
                                         .child(
                                             div()
@@ -75,7 +101,7 @@ impl AzurchApp {
                                                 .truncate()
                                                 .child(format!(
                                                     "{}{}  {}",
-                                                    format_bytes(entry.size),
+                                                    format_bytes(size),
                                                     self.preview_image_dims
                                                         .map(|(w, h)| format!("  {w}×{h}"))
                                                         .unwrap_or_default(),
@@ -95,14 +121,16 @@ impl AzurchApp {
                                                 true,
                                                 p,
                                             )
-                                            .on_click(
-                                                cx.listener(|this, _, _, _| this.open_selected()),
-                                            ),
+                                            .on_click(cx.listener(move |_, _, _, _| {
+                                                let _ = azurch_win32::open_file(&open_path);
+                                            })),
                                         )
                                         .child(
                                             icon_btn("ql-folder", "folder-open", false, p)
-                                                .on_click(cx.listener(|this, _, _, _| {
-                                                    this.open_selected_folder();
+                                                .on_click(cx.listener(move |_, _, _, _| {
+                                                    let _ = azurch_win32::open_containing_folder(
+                                                        &reveal_path,
+                                                    );
                                                 })),
                                         )
                                         .child(icon_btn("ql-close", "x", false, p).on_click(
@@ -116,7 +144,7 @@ impl AzurchApp {
                         )
                         .child(render_preview_body(
                             is_img,
-                            &entry.full_path,
+                            &full_path,
                             self.preview_text.as_deref(),
                             448.0,
                             p,

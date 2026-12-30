@@ -367,9 +367,20 @@ impl AzurchApp {
             return;
         };
         let target_path = row.entry.full_path.clone();
+        let name = row.entry.name.clone();
+        self.check_locks_for_path(target_path, name, false, cx);
+    }
+
+    pub(crate) fn check_locks_for_path(
+        &mut self,
+        target_path: String,
+        name: String,
+        report_toast: bool,
+        cx: &mut Context<Self>,
+    ) {
         self.locks_gen = self.locks_gen.wrapping_add(1);
         let request_gen = self.locks_gen;
-        self.status_note = format!("Checking locks on {}...", row.entry.name);
+        self.status_note = format!("Checking locks on {name}...");
         cx.notify();
 
         cx.spawn(async move |this, cx| {
@@ -383,6 +394,20 @@ impl AzurchApp {
 
             let _ = this.update(cx, |app, cx| {
                 if app.locks_gen != request_gen {
+                    return;
+                }
+                if report_toast {
+                    let msg = if locks.is_empty() {
+                        format!("No active locks on {name}")
+                    } else {
+                        let summary: Vec<String> = locks
+                            .iter()
+                            .take(3)
+                            .map(|l| format!("{} ({})", l.name, l.pid))
+                            .collect();
+                        format!("Locked by: {}", summary.join(", "))
+                    };
+                    app.show_toast(msg, !locks.is_empty(), cx);
                     return;
                 }
                 let still_selected = app

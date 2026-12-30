@@ -15,7 +15,7 @@ pub enum Page {
 
 #[derive(Debug, Clone)]
 pub struct FileClipboard {
-    pub path: String,
+    pub paths: Vec<String>,
     pub is_cut: bool,
 }
 
@@ -225,7 +225,10 @@ pub struct SearchTab {
     pub title: String,
     pub query: String,
     pub preset: FilterPreset,
+    pub date_filter: DateFilter,
+    pub size_filter: SizeFilter,
     pub folder_scope: Option<String>,
+    pub drive_filter: Option<String>,
     pub sort_col: SortColumn,
     pub sort_dir: SortDirection,
 }
@@ -236,7 +239,10 @@ impl Default for SearchTab {
             title: "All Files".to_string(),
             query: String::new(),
             preset: FilterPreset::All,
+            date_filter: DateFilter::Any,
+            size_filter: SizeFilter::Any,
             folder_scope: None,
+            drive_filter: None,
             sort_col: SortColumn::Relevance,
             sort_dir: SortDirection::Desc,
         }

@@ -63,6 +63,7 @@ impl AzurchApp {
         });
         self.raw_query = next;
         self.show_suggest = false;
+        self.suggest_anim.animate_to(0.0);
         self.page = Page::Search;
         self.sync_active_tab();
         self.run_search(true, cx);
@@ -118,8 +119,9 @@ impl AzurchApp {
             .iter()
             .any(|p| p.eq_ignore_ascii_case(&val))
         {
-            self.settings.exclude_patterns.push(val);
+            self.settings.exclude_patterns.push(val.clone());
             self.settings.save();
+            self.show_toast(format!("Excluded \"{val}\""), false, cx);
         }
         self.excl_input
             .update(cx, |s, cx| s.set_value(String::new(), window, cx));
@@ -135,15 +137,43 @@ impl AzurchApp {
     }
 
     pub(crate) fn export_results_csv(&mut self, cx: &mut Context<Self>) {
-        if self.results.is_empty() {
+        let rows: Vec<(String, String, String, u64, String)> = if self.page == Page::Files {
+            let pane = &self.fm_panes[self.fm_active_pane];
+            if pane.entries.is_empty() {
+                self.show_toast("Nothing to export", true, cx);
+                return;
+            }
+            if pane.selected_set.len() > 1 {
+                pane.selected_set
+                    .iter()
+                    .filter_map(|&i| pane.entries.get(i))
+                    .map(|e| {
+                        (
+                            e.name.clone(),
+                            e.full_path.clone(),
+                            e.extension.clone(),
+                            e.size,
+                            format_timestamp(e.modified_secs),
+                        )
+                    })
+                    .collect()
+            } else {
+                pane.entries
+                    .iter()
+                    .map(|e| {
+                        (
+                            e.name.clone(),
+                            e.full_path.clone(),
+                            e.extension.clone(),
+                            e.size,
+                            format_timestamp(e.modified_secs),
+                        )
+                    })
+                    .collect()
+            }
+        } else if self.results.is_empty() {
             return;
-        }
-        let dir = dirs::desktop_dir()
-            .or_else(dirs::download_dir)
-            .unwrap_or_else(|| PathBuf::from("."));
-        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
-        let out_path = dir.join(format!("azurch_export_{ts}.csv"));
-        let rows: Vec<(String, String, String, u64, String)> = if self.selected_set.len() > 1 {
+        } else if self.selected_set.len() > 1 {
             self.selected_set
                 .iter()
                 .filter_map(|&i| self.results.get(i))
@@ -173,6 +203,11 @@ impl AzurchApp {
                 })
                 .collect()
         };
+        let dir = dirs::desktop_dir()
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let ts = chrono::Local::now().format("%Y%m%d_%H%M%S");
+        let out_path = dir.join(format!("azurch_export_{ts}.csv"));
         self.status_note = format!("Exporting {} rows...", rows.len());
         cx.notify();
 
@@ -276,6 +311,54 @@ impl AzurchApp {
     }
 
     pub(crate) fn toggle_quick_look(&mut self, cx: &mut Context<Self>) {
+        if self.page == Page::Files {
+            let pane = &self.fm_panes[self.fm_active_pane];
+            let Some(entry) = pane.selected_idx.and_then(|i| pane.entries.get(i)).cloned() else {
+                return;
+            };
+            self.quick_look_open = !self.quick_look_open;
+            self.quick_look_anim
+                .animate_to(if self.quick_look_open { 1.0 } else { 0.0 });
+            if self.quick_look_open {
+                let target_path = entry.full_path.clone();
+                self.preview_image_dims = None;
+                if entry.is_dir {
+                    self.preview_text = Some("Directory".into());
+                } else if crate::state::is_image_ext(&entry.extension) {
+                    self.preview_text = None;
+                    cx.spawn(async move |this, cx| {
+                        let dims = cx
+                            .background_executor()
+                            .spawn(async move {
+                                azurch_core::file_ops::read_image_dimensions(
+                                    std::path::Path::new(&target_path),
+                                )
+                            })
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.preview_image_dims = dims;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                } else {
+                    self.preview_text = Some("Loading preview...".into());
+                    cx.spawn(async move |this, cx| {
+                        let preview = cx
+                            .background_executor()
+                            .spawn(async move { crate::state::read_text_preview(&target_path) })
+                            .await;
+                        let _ = this.update(cx, |app, cx| {
+                            app.preview_text = preview;
+                            cx.notify();
+                        });
+                    })
+                    .detach();
+                }
+            }
+            cx.notify();
+            return;
+        }
         if self.selected_idx.is_none() && !self.quick_look_open {
             return;
         }

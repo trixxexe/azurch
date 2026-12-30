@@ -214,7 +214,7 @@ impl AzurchApp {
                                     )
                             }))
                             .child(
-                                icon_btn("fm-edit-path", "search", false, p).on_click(
+                                icon_btn("fm-edit-path", "pencil", false, p).on_click(
                                     cx.listener(|this, _, window, cx| {
                                         this.fm_start_edit_path(window, cx);
                                     }),
@@ -224,10 +224,14 @@ impl AzurchApp {
                     })
                     .when_some(self.fm_clipboard.as_ref(), |el, clip| {
                         let tag = if clip.is_cut { "Move" } else { "Copy" };
-                        let name = std::path::Path::new(&clip.path)
-                            .file_name()
-                            .map(|n| n.to_string_lossy().into_owned())
-                            .unwrap_or_else(|| clip.path.clone());
+                        let label = if clip.paths.len() == 1 {
+                            std::path::Path::new(&clip.paths[0])
+                                .file_name()
+                                .map(|n| n.to_string_lossy().into_owned())
+                                .unwrap_or_else(|| clip.paths[0].clone())
+                        } else {
+                            format!("{} items", clip.paths.len())
+                        };
                         el.child(
                             div()
                                 .px_2()
@@ -241,7 +245,7 @@ impl AzurchApp {
                                 .font_family(MONO_FONT)
                                 .text_xs()
                                 .text_color(p.text_primary)
-                                .child(format!("{tag}: {name}")),
+                                .child(format!("{tag}: {label}")),
                         )
                     }),
             )
@@ -289,6 +293,12 @@ impl AzurchApp {
                                     p.border_subtle
                                 })
                                 .hover(|s| s.bg(p.bg_elevated))
+                                .on_drop(cx.listener({
+                                    let drop_root = d.root.clone();
+                                    move |this, path: &String, _, cx| {
+                                        this.fm_move_to_dir(path.clone(), drop_root.clone(), cx);
+                                    }
+                                }))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     this.fm_navigate(this.fm_active_pane, root.clone(), true, cx);
                                 }))

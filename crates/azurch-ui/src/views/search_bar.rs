@@ -200,6 +200,7 @@ impl AzurchApp {
                                                                 },
                                                             );
                                                             this.show_suggest = false;
+                                                            this.suggest_anim.animate_to(0.0);
                                                             this.sync_active_tab();
                                                             this.run_search(true, cx);
                                                         },
@@ -256,6 +257,7 @@ impl AzurchApp {
                                                 .hover(|s| s.bg(p.bg_elevated))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.date_filter = df;
+                                                    this.sync_active_tab();
                                                     this.run_search(true, cx);
                                                 }))
                                                 .child(df.label())
@@ -295,6 +297,7 @@ impl AzurchApp {
                                                 .hover(|s| s.bg(p.bg_elevated))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.size_filter = sf;
+                                                    this.sync_active_tab();
                                                     this.run_search(true, cx);
                                                 }))
                                                 .child(sf.label())
@@ -382,6 +385,7 @@ impl AzurchApp {
                                                     })
                                                     .on_click(cx.listener(|this, _, _, cx| {
                                                         this.drive_filter = None;
+                                                        this.sync_active_tab();
                                                         this.run_search(true, cx);
                                                     }))
                                                     .child("All"),
@@ -421,6 +425,7 @@ impl AzurchApp {
                                                                 this.drive_filter =
                                                                     Some(root.clone());
                                                                 this.folder_scope = None;
+                                                                this.sync_active_tab();
                                                                 this.run_search(true, cx);
                                                             },
                                                         ))

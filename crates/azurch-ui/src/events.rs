@@ -11,7 +11,10 @@ impl AzurchApp {
         if let Some(tab) = self.tabs.get_mut(self.active_tab) {
             tab.query = self.raw_query.clone();
             tab.preset = self.preset;
+            tab.date_filter = self.date_filter;
+            tab.size_filter = self.size_filter;
             tab.folder_scope = self.folder_scope.clone();
+            tab.drive_filter = self.drive_filter.clone();
             tab.sort_col = self.sort_col;
             tab.sort_dir = self.sort_dir;
             tab.title = if !self.raw_query.trim().is_empty() {
@@ -49,7 +52,10 @@ impl AzurchApp {
         let tab = self.tabs[idx].clone();
         self.raw_query = tab.query.clone();
         self.preset = tab.preset;
+        self.date_filter = tab.date_filter;
+        self.size_filter = tab.size_filter;
         self.folder_scope = tab.folder_scope;
+        self.drive_filter = tab.drive_filter;
         self.sort_col = tab.sort_col;
         self.sort_dir = tab.sort_dir;
         self.page = Page::Search;
@@ -101,6 +107,7 @@ impl AzurchApp {
                 cx.background_executor()
                     .timer(Duration::from_millis(120))
                     .await;
+                let mut should_focus_search = false;
                 let keep_going = this
                     .update(cx, |app, cx| {
                         let mut ui_dirty = false;
@@ -158,22 +165,14 @@ impl AzurchApp {
                             need_search = true;
                         }
 
-                        let mut summoned = false;
                         while app.hotkey_rx.try_recv().is_ok() {
-                            summoned = true;
-                        }
-                        if summoned {
-                            let _ = win_handle.update(cx, |_, window, cx| {
-                                app.search_input.update(cx, |s, cx| s.focus(window, cx));
-                            });
+                            should_focus_search = true;
                         }
 
                         while let Ok(tray_action) = app.tray_rx.try_recv() {
                             match tray_action {
                                 azurch_win32::TrayAction::ShowHide => {
-                                    let _ = win_handle.update(cx, |_, window, cx| {
-                                        app.search_input.update(cx, |s, cx| s.focus(window, cx));
-                                    });
+                                    should_focus_search = true;
                                 }
                                 azurch_win32::TrayAction::RebuildIndex => {
                                     app.rebuild_index_now(cx);
@@ -191,11 +190,13 @@ impl AzurchApp {
                         if let Some(ref toast) = app.toast
                             && std::time::Instant::now() >= toast.expires_at
                         {
-                            app.toast_anim.animate_to(0.0);
-                            if app.toast_anim.value <= 0.05 {
+                            if app.toast_anim.target() > 0.01 {
+                                app.toast_anim.animate_to(0.0);
+                                ui_dirty = true;
+                            } else if app.toast_anim.value <= 0.05 {
                                 app.toast = None;
+                                ui_dirty = true;
                             }
-                            ui_dirty = true;
                         }
 
                         if need_search {
@@ -208,6 +209,16 @@ impl AzurchApp {
                     .is_ok();
                 if !keep_going {
                     break;
+                }
+                if should_focus_search {
+                    let search_input = this
+                        .update(cx, |app, _| app.search_input.clone())
+                        .ok();
+                    if let Some(input) = search_input {
+                        let _ = win_handle.update(cx, |_, window, cx| {
+                            input.update(cx, |s, cx| s.focus(window, cx));
+                        });
+                    }
                 }
             }
         })

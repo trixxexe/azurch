@@ -135,9 +135,11 @@ impl AzurchApp {
             "escape" => {
                 if self.quick_look_open {
                     self.quick_look_open = false;
+                    self.quick_look_anim.animate_to(0.0);
                     cx.notify();
                 } else if self.show_suggest {
                     self.show_suggest = false;
+                    self.suggest_anim.animate_to(0.0);
                     cx.notify();
                 } else if !self.raw_query.is_empty() && self.page == Page::Search {
                     self.raw_query.clear();
@@ -149,7 +151,7 @@ impl AzurchApp {
                     self.run_search(true, cx);
                 }
             }
-            "f3" if self.selected_idx.is_some() => {
+            "f3" if self.selected_idx.is_some() || self.page == Page::Files => {
                 self.toggle_quick_look(cx);
             }
             "down" if !self.results.is_empty() && self.page != Page::Settings => {
