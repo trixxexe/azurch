@@ -1,6 +1,6 @@
 use crate::app::AzurchApp;
 use crate::state::Page;
-use gpui_kit::{Context, KeyDownEvent, Window};
+use gpui_kit::{Context, Focusable, KeyDownEvent, Window};
 
 impl AzurchApp {
     pub(crate) fn on_key_down(
