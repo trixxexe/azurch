@@ -106,7 +106,11 @@ impl AzurchApp {
             }
         }
 
-        if ctrl && key.eq_ignore_ascii_case("a") && self.page != Page::Settings {
+        if ctrl
+            && key.eq_ignore_ascii_case("a")
+            && self.page != Page::Settings
+            && !self.search_input.read(cx).focus_handle(cx).is_focused(window)
+        {
             return self.select_all_results(cx);
         }
         if ctrl && key.eq_ignore_ascii_case("k") {

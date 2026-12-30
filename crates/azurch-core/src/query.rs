@@ -51,6 +51,7 @@ pub enum Term {
     ModifiedAfter(i64),
     ModifiedBefore(i64),
     PathContains(String),
+    PathPrefix(String),
     OnlyFiles,
     OnlyFolders,
     OnlyEmpty,
@@ -66,6 +67,8 @@ pub struct QueryClause {
 pub struct ParsedQuery {
     /// OR-of-ANDs: each inner `Vec<QueryClause>` is an AND group; groups are ORed.
     pub or_groups: Vec<Vec<QueryClause>>,
+    /// Mandatory AND clauses (UI filter pills, drive/folder scopes) that apply even across `OR`.
+    pub required_clauses: Vec<QueryClause>,
     /// Extracted `content:` or `c:` search term if present.
     pub content_query: Option<String>,
     pub case_sensitive: bool,
@@ -151,6 +154,7 @@ impl ParsedQuery {
 
         Self {
             or_groups,
+            required_clauses: Vec::new(),
             content_query,
             case_sensitive,
             preset,
@@ -158,12 +162,63 @@ impl ParsedQuery {
         }
     }
 
+    /// Appends mandatory AND filter clauses (e.g. `dm:7d`, `size:>1mb`, `file:`)
+    /// that every hit must satisfy regardless of `|` / `OR` operators in the main query.
+    pub fn with_required_filters(mut self, required_input: &str) -> Self {
+        for tok in tokenize(required_input) {
+            if tok == "|" || tok.eq_ignore_ascii_case("OR") {
+                continue;
+            }
+            let (negated, body) = if let Some(rest) = tok.strip_prefix('!') {
+                if rest.is_empty() {
+                    continue;
+                }
+                (true, rest)
+            } else {
+                (false, tok.as_str())
+            };
+            if let Some(term) = parse_term(body, self.case_sensitive) {
+                self.required_clauses.push(QueryClause { negated, term });
+            }
+        }
+        self
+    }
+
+    /// Restricts results to entries equal to or strictly inside `scope_path`
+    /// using normalized `/` separators and segment-boundary matching.
+    pub fn with_scope_prefix(mut self, scope_path: Option<&str>) -> Self {
+        if let Some(raw) = scope_path {
+            let norm = normalize_path_filter(raw);
+            if !norm.is_empty() {
+                self.required_clauses.push(QueryClause {
+                    negated: false,
+                    term: Term::PathPrefix(norm),
+                });
+            }
+        }
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.or_groups.is_empty()
+            && self.required_clauses.is_empty()
             && self.content_query.is_none()
             && self.preset == FilterPreset::All
             && self.exclusions.is_empty()
     }
+}
+
+#[inline]
+fn normalize_path_filter(raw: &str) -> String {
+    let mut s = raw.trim().trim_matches('"').replace('\\', "/").to_ascii_lowercase();
+    while s.len() > 1 && s.ends_with('/') {
+        // Keep drive roots like "d:/" intact so prefix matching matches only that drive.
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    s
 }
 
 #[inline]
@@ -245,7 +300,7 @@ fn parse_term(body: &str, case_sensitive: bool) -> Option<Term> {
     }
 
     if let Some(p) = strip_prefix_ci(body, "path:").or_else(|| strip_prefix_ci(body, "parent:")) {
-        let clean = p.trim_matches('"').to_ascii_lowercase();
+        let clean = normalize_path_filter(p);
         if !clean.is_empty() {
             return Some(Term::PathContains(clean));
         }
@@ -264,10 +319,26 @@ fn parse_term(body: &str, case_sensitive: bool) -> Option<Term> {
             return Some(Term::ModifiedAfter(now - 86_400));
         } else if dm_low == "yesterday" {
             return Some(Term::ModifiedAfter(now - 2 * 86_400));
+        } else if dm_low == "thisweek" || dm_low == "week" {
+            return Some(Term::ModifiedAfter(now - 7 * 86_400));
+        } else if dm_low == "thismonth" || dm_low == "month" {
+            return Some(Term::ModifiedAfter(now - 30 * 86_400));
         } else if let Some(days_str) = dm_low.strip_suffix('d')
             && let Ok(days) = days_str.parse::<i64>()
         {
             return Some(Term::ModifiedAfter(now - days * 86_400));
+        } else if let Some(weeks_str) = dm_low.strip_suffix('w')
+            && let Ok(weeks) = weeks_str.parse::<i64>()
+        {
+            return Some(Term::ModifiedAfter(now - weeks * 7 * 86_400));
+        } else if let Some(months_str) = dm_low.strip_suffix('m')
+            && let Ok(months) = months_str.parse::<i64>()
+        {
+            return Some(Term::ModifiedAfter(now - months * 30 * 86_400));
+        } else if let Some(years_str) = dm_low.strip_suffix('y')
+            && let Ok(years) = years_str.parse::<i64>()
+        {
+            return Some(Term::ModifiedAfter(now - years * 365 * 86_400));
         } else if let Some(hours_str) = dm_low.strip_suffix('h')
             && let Ok(hours) = hours_str.parse::<i64>()
         {
@@ -428,8 +499,8 @@ fn matches_preset(preset: FilterPreset, entry: &FileEntry, ext: &str) -> bool {
         "md", "txt", "pdf", "doc", "docx", "rtf", "odt", "csv", "xlsx", "pptx",
     ];
     const MEDIA_EXTS: &[&str] = &[
-        "png", "jpg", "jpeg", "gif", "webp", "svg", "mp4", "mkv", "mov", "avi", "mp3", "wav",
-        "flac", "ogg",
+        "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "mp4", "mkv", "mov", "avi",
+        "webm", "wmv", "mp3", "wav", "flac", "ogg", "m4a", "aac",
     ];
     const ARCHIVE_EXTS: &[&str] = &["zip", "7z", "rar", "tar", "gz", "xz", "zst", "iso"];
 
@@ -461,6 +532,7 @@ pub fn execute_query_sorted(
     let entries = &index.entries;
 
     if query.or_groups.is_empty()
+        && query.required_clauses.is_empty()
         && query.content_query.is_none()
         && sort_col == SortColumn::Relevance
     {
@@ -491,11 +563,6 @@ pub fn execute_query_sorted(
             } else if count_all {
                 break;
             }
-            // Cap full scan when returning unfiltered default view on huge volumes.
-            if !count_all && hits.len() >= limit && idx >= limit.saturating_mul(4) {
-                matched = index.active_count;
-                break;
-            }
         }
         return SearchResponse {
             total_matched: if count_all { index.active_count } else { matched },
@@ -518,18 +585,40 @@ pub fn execute_query_sorted(
         if !matches_preset(query.preset, entry, ext) {
             return None;
         }
+
+        let name = index.entry_name(entry);
+        let mut required_score = 0i32;
+        for clause in &query.required_clauses {
+            let (m, s, _) = eval_term(
+                index,
+                id,
+                entry,
+                name,
+                ext,
+                &clause.term,
+                query.case_sensitive,
+                path_scratch,
+            );
+            let passed = if clause.negated { !m } else { m };
+            if !passed {
+                return None;
+            }
+            if !clause.negated {
+                required_score += s;
+            }
+        }
+
         if query.or_groups.is_empty() {
             if index.is_excluded(id, &query.exclusions) {
                 return None;
             }
             return Some(SearchHit {
                 id,
-                score: 10,
+                score: 10 + required_score,
                 match_ranges: Vec::new(),
             });
         }
 
-        let name = index.entry_name(entry);
         let mut best_score = i32::MIN;
         let mut best_ranges = Vec::new();
         let mut matched_any_or = false;
@@ -581,7 +670,7 @@ pub fn execute_query_sorted(
             let len_penalty = (name.len() as i32).min(60);
             Some(SearchHit {
                 id,
-                score: best_score - len_penalty / 4,
+                score: best_score + required_score - len_penalty / 4,
                 match_ranges: best_ranges,
             })
         } else {
@@ -722,6 +811,10 @@ fn eval_term(
         Term::ModifiedBefore(ts) => (entry.modified_secs <= *ts, 20, None),
         Term::PathContains(needle) => {
             let ok = index.path_contains_lower(id, needle, path_scratch);
+            (ok, 30, None)
+        }
+        Term::PathPrefix(prefix) => {
+            let ok = index.path_has_prefix_lower(id, prefix, path_scratch);
             (ok, 30, None)
         }
         Term::OnlyFiles => (!entry.flags.is_dir(), 10, None),

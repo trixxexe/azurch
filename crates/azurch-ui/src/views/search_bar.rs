@@ -256,7 +256,13 @@ impl AzurchApp {
                                                 })
                                                 .hover(|s| s.bg(p.bg_elevated))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.date_filter = df;
+                                                    this.date_filter = if df != crate::state::DateFilter::Any
+                                                        && this.date_filter == df
+                                                    {
+                                                        crate::state::DateFilter::Any
+                                                    } else {
+                                                        df
+                                                    };
                                                     this.sync_active_tab();
                                                     this.run_search(true, cx);
                                                 }))
@@ -296,13 +302,56 @@ impl AzurchApp {
                                                 })
                                                 .hover(|s| s.bg(p.bg_elevated))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
-                                                    this.size_filter = sf;
+                                                    this.size_filter = if sf != crate::state::SizeFilter::Any
+                                                        && this.size_filter == sf
+                                                    {
+                                                        crate::state::SizeFilter::Any
+                                                    } else {
+                                                        sf
+                                                    };
                                                     this.sync_active_tab();
                                                     this.run_search(true, cx);
                                                 }))
                                                 .child(sf.label())
                                         }),
                                 ),
+                        )
+                        .when(
+                            self.preset != FilterPreset::All
+                                || self.date_filter != crate::state::DateFilter::Any
+                                || self.size_filter != crate::state::SizeFilter::Any
+                                || self.drive_filter.is_some()
+                                || self.folder_scope.is_some(),
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("filters-reset")
+                                        .ml_auto()
+                                        .px_2()
+                                        .h(px(20.0))
+                                        .flex()
+                                        .items_center()
+                                        .gap_1()
+                                        .rounded_sm()
+                                        .cursor_pointer()
+                                        .border_1()
+                                        .border_color(p.border_subtle)
+                                        .text_color(p.text_secondary)
+                                        .hover(|s| s.bg(p.bg_elevated).text_color(p.text_primary))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.preset = FilterPreset::All;
+                                            this.date_filter = crate::state::DateFilter::Any;
+                                            this.size_filter = crate::state::SizeFilter::Any;
+                                            this.drive_filter = None;
+                                            this.folder_scope = None;
+                                            this.view_mode = ViewMode::List;
+                                            this.sync_active_tab();
+                                            this.run_search(true, cx);
+                                        }))
+                                        .child(d2_icon("x", 11.0, p.text_muted))
+                                        .child("Reset"),
+                                )
+                            },
                         ),
                 )
             })
@@ -342,9 +391,11 @@ impl AzurchApp {
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.preset = preset;
-                                            if preset == FilterPreset::Media {
-                                                this.view_mode = ViewMode::MediaGrid;
-                                            }
+                                            this.view_mode = if preset == FilterPreset::Media {
+                                                ViewMode::MediaGrid
+                                            } else {
+                                                ViewMode::List
+                                            };
                                             this.sync_active_tab();
                                             this.run_search(true, cx);
                                         }))
@@ -356,7 +407,7 @@ impl AzurchApp {
                             h_flex()
                                 .gap_2()
                                 .items_center()
-                                .when(self.drive_stats.len() > 1, |el| {
+                                .when(self.drive_stats.len() > 1 || self.drive_filter.is_some(), |el| {
                                     el.child(
                                         h_flex()
                                             .gap_1()
@@ -422,8 +473,17 @@ impl AzurchApp {
                                                         })
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
-                                                                this.drive_filter =
-                                                                    Some(root.clone());
+                                                                let already = this
+                                                                    .drive_filter
+                                                                    .as_deref()
+                                                                    .is_some_and(|f| {
+                                                                        f.eq_ignore_ascii_case(&root)
+                                                                    });
+                                                                this.drive_filter = if already {
+                                                                    None
+                                                                } else {
+                                                                    Some(root.clone())
+                                                                };
                                                                 this.folder_scope = None;
                                                                 this.sync_active_tab();
                                                                 this.run_search(true, cx);
@@ -437,8 +497,16 @@ impl AzurchApp {
                                 .child(
                                     toolbar_btn(
                                         "excl-toggle",
-                                        "eye-off",
-                                        "Excluded",
+                                        if self.settings.exclude_noisy {
+                                            "eye-off"
+                                        } else {
+                                            "eye"
+                                        },
+                                        if self.settings.exclude_noisy {
+                                            "Hide noisy"
+                                        } else {
+                                            "Show all"
+                                        },
                                         self.settings.exclude_noisy,
                                         false,
                                         p,

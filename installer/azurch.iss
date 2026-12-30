@@ -4,7 +4,7 @@
 ; optional Desktop shortcut, and optional "Open in Azurch" Explorer menu entry.
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.0"
+  #define MyAppVersion "0.2.1"
 #endif
 
 #define MyAppName "Azurch"

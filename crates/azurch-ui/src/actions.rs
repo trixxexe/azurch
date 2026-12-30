@@ -11,26 +11,40 @@ use std::sync::Arc;
 impl AzurchApp {
     pub(crate) fn effective_query_and_sort(
         &self,
-    ) -> (String, FilterPreset, SortColumn, SortDirection, Vec<String>) {
-        let mut q = match self.page {
-            Page::LargestFiles => "file: size:>1mb".to_string(),
-            Page::RecentToday => "dm:today".to_string(),
+    ) -> (
+        String,
+        String,
+        Option<String>,
+        FilterPreset,
+        SortColumn,
+        SortDirection,
+        Vec<String>,
+    ) {
+        let mut required_parts: Vec<&str> = Vec::new();
+        let raw_q = match self.page {
+            Page::LargestFiles => {
+                required_parts.push("file:");
+                required_parts.push("size:>1mb");
+                String::new()
+            }
+            Page::RecentToday => {
+                required_parts.push("dm:today");
+                String::new()
+            }
             _ => self.raw_query.clone(),
         };
 
-        if self.page == Page::Search {
+        let scope_prefix = if self.page == Page::Search {
             if let Some(tok) = self.date_filter.query_token() {
-                q = format!("{tok} {q}");
+                required_parts.push(tok);
             }
             if let Some(tok) = self.size_filter.query_token() {
-                q = format!("{tok} {q}");
+                required_parts.push(tok);
             }
-            if let Some(ref scope) = self.folder_scope {
-                q = format!("path:\"{scope}\" {q}");
-            } else if let Some(ref drv) = self.drive_filter {
-                q = format!("path:\"{drv}\" {q}");
-            }
-        }
+            self.folder_scope.clone().or_else(|| self.drive_filter.clone())
+        } else {
+            None
+        };
 
         let exclusions = if self.settings.exclude_noisy {
             self.settings.exclude_patterns.clone()
@@ -38,22 +52,35 @@ impl AzurchApp {
             Vec::new()
         };
 
+        let required_filters = required_parts.join(" ");
         match self.page {
             Page::LargestFiles => (
-                q,
+                raw_q,
+                required_filters,
+                scope_prefix,
                 FilterPreset::Files,
-                SortColumn::Size,
-                SortDirection::Desc,
+                self.sort_col,
+                self.sort_dir,
                 exclusions,
             ),
             Page::RecentToday => (
-                q,
+                raw_q,
+                required_filters,
+                scope_prefix,
                 FilterPreset::All,
-                SortColumn::Modified,
-                SortDirection::Desc,
+                self.sort_col,
+                self.sort_dir,
                 exclusions,
             ),
-            _ => (q, self.preset, self.sort_col, self.sort_dir, exclusions),
+            _ => (
+                raw_q,
+                required_filters,
+                scope_prefix,
+                self.preset,
+                self.sort_col,
+                self.sort_dir,
+                exclusions,
+            ),
         }
     }
 
@@ -75,7 +102,8 @@ impl AzurchApp {
 
         self.search_gen = self.search_gen.wrapping_add(1);
         let request_gen = self.search_gen;
-        let (q_str, preset, sort_col, sort_dir, exclusions) = self.effective_query_and_sort();
+        let (q_str, required_filters, scope_prefix, preset, sort_col, sort_dir, exclusions) =
+            self.effective_query_and_sort();
         let case_sensitive = self.settings.case_sensitive;
         let max_results = self.settings.max_results;
         let frecency = if sort_col == SortColumn::Relevance && !self.settings.frecency.is_empty() {
@@ -89,8 +117,10 @@ impl AzurchApp {
             let (resp, resolved) = cx
                 .background_executor()
                 .spawn(async move {
-                    let (resp, mut items) = eng.search_and_resolve(
+                    let (resp, mut items) = eng.search_and_resolve_filtered(
                         &q_str,
+                        &required_filters,
+                        scope_prefix.as_deref(),
                         preset,
                         case_sensitive,
                         max_results,

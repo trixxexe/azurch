@@ -1,5 +1,5 @@
 use crate::app::AzurchApp;
-use crate::state::{Page, SearchTab};
+use crate::state::{Page, SearchTab, ViewMode};
 use azurch_core::query::FilterPreset;
 use azurch_core::scanner::IndexEvent;
 use gpui_kit::{Context, Window};
@@ -58,6 +58,11 @@ impl AzurchApp {
         self.drive_filter = tab.drive_filter;
         self.sort_col = tab.sort_col;
         self.sort_dir = tab.sort_dir;
+        self.view_mode = if tab.preset == FilterPreset::Media {
+            ViewMode::MediaGrid
+        } else {
+            ViewMode::List
+        };
         self.page = Page::Search;
         self.search_input
             .update(cx, |s, cx| s.set_value(tab.query, window, cx));

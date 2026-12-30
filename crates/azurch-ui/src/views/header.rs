@@ -25,7 +25,8 @@ impl AzurchApp {
                     .h_full()
                     .gap_3()
                     .items_center()
-                    .window_control_area(WindowControlArea::Drag)
+                    // Keep interactive buttons OUTSIDE WindowControlArea::Drag so Windows
+                    // WM_NCHITTEST (HTCAPTION) never swallows clicks on them.
                     .child(
                         icon_btn(
                             "sidebar-toggle",
@@ -39,31 +40,38 @@ impl AzurchApp {
                     )
                     .child(
                         h_flex()
-                            .gap_2()
+                            .h_full()
+                            .gap_3()
                             .items_center()
-                            .child(d2_icon("search", 16.0, p.text_primary))
+                            .window_control_area(WindowControlArea::Drag)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
+                                    .child(d2_icon("search", 16.0, p.text_primary))
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(p.text_primary)
+                                            .child("Azurch"),
+                                    ),
+                            )
+                            .child(div().w(px(1.0)).h(px(16.0)).bg(p.border_subtle))
                             .child(
                                 div()
-                                    .text_sm()
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(p.text_primary)
-                                    .child("Azurch"),
+                                    .text_xs()
+                                    .text_color(if self.indexing_active {
+                                        p.accent
+                                    } else {
+                                        p.text_muted
+                                    })
+                                    .child(if self.indexing_active {
+                                        "Indexing"
+                                    } else {
+                                        "Live"
+                                    }),
                             ),
-                    )
-                    .child(div().w(px(1.0)).h(px(16.0)).bg(p.border_subtle))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(if self.indexing_active {
-                                p.accent
-                            } else {
-                                p.text_muted
-                            })
-                            .child(if self.indexing_active {
-                                "Indexing"
-                            } else {
-                                "Live"
-                            }),
                     )
                     .when(!self.is_elevated, |el| {
                         el.child(
@@ -98,7 +106,13 @@ impl AzurchApp {
                                 }))
                                 .child("Run as Admin"),
                         )
-                    }),
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .h_full()
+                            .window_control_area(WindowControlArea::Drag),
+                    ),
             )
             .child(
                 h_flex()

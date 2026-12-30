@@ -427,10 +427,8 @@ impl FileIndex {
         out
     }
 
-    /// Checks whether the resolved path of `id` contains `needle_lower` (ASCII case-insensitive)
-    /// reusing `scratch` to avoid per-entry heap allocations during query evaluation.
     #[inline]
-    pub fn path_contains_lower(&self, id: FileId, needle_lower: &str, scratch: &mut String) -> bool {
+    fn write_normalized_path_lower(&self, id: FileId, scratch: &mut String) -> bool {
         if id.is_none() || (id.0 as usize) >= self.entries.len() {
             return false;
         }
@@ -457,29 +455,78 @@ impl FileIndex {
             .get(volume_idx as usize)
             .map(|v| v.root_path.as_str())
             .unwrap_or("");
-        let sep = if root.contains('\\') { '\\' } else { '/' };
         let trimmed_root = root.trim_end_matches(['/', '\\']);
         for ch in trimmed_root.chars() {
-            scratch.push(ch.to_ascii_lowercase());
+            scratch.push(if ch == '\\' {
+                '/'
+            } else {
+                ch.to_ascii_lowercase()
+            });
         }
         for &part_id in parts[..depth].iter().rev() {
             let name = self.entry_name(&self.entries[part_id.0 as usize]);
             if name.is_empty() {
                 continue;
             }
-            if !scratch.ends_with(sep) {
-                scratch.push(sep);
+            if !scratch.ends_with('/') {
+                scratch.push('/');
             }
             for ch in name.chars() {
-                scratch.push(ch.to_ascii_lowercase());
+                scratch.push(if ch == '\\' {
+                    '/'
+                } else {
+                    ch.to_ascii_lowercase()
+                });
             }
         }
         if scratch.is_empty() && !root.is_empty() {
             for ch in root.chars() {
-                scratch.push(ch.to_ascii_lowercase());
+                scratch.push(if ch == '\\' {
+                    '/'
+                } else {
+                    ch.to_ascii_lowercase()
+                });
             }
         }
-        scratch.contains(needle_lower)
+        true
+    }
+
+    /// Checks whether the resolved path of `id` contains `needle_lower` (ASCII case-insensitive,
+    /// normalizing `\` and `/` separators) reusing `scratch` to avoid per-entry heap allocations.
+    #[inline]
+    pub fn path_contains_lower(&self, id: FileId, needle_lower: &str, scratch: &mut String) -> bool {
+        if !self.write_normalized_path_lower(id, scratch) {
+            return false;
+        }
+        if needle_lower.contains('\\') {
+            let norm = needle_lower.replace('\\', "/");
+            scratch.contains(&norm)
+        } else {
+            scratch.contains(needle_lower)
+        }
+    }
+
+    /// Checks whether the resolved path of `id` equals or lies inside `prefix_lower_slash`
+    /// on a path-segment boundary (e.g. `c:/users/a/docs` matches `c:/users/a/docs/file.txt`
+    /// but NOT `c:/users/a/docs2/file.txt`).
+    #[inline]
+    pub fn path_has_prefix_lower(
+        &self,
+        id: FileId,
+        prefix_lower_slash: &str,
+        scratch: &mut String,
+    ) -> bool {
+        if !self.write_normalized_path_lower(id, scratch) {
+            return false;
+        }
+        if scratch == prefix_lower_slash {
+            return true;
+        }
+        if !scratch.starts_with(prefix_lower_slash) {
+            return false;
+        }
+        prefix_lower_slash.ends_with('/')
+            || scratch.as_bytes().get(prefix_lower_slash.len()) == Some(&b'/')
     }
 
     /// Allocation-free check whether this entry or any ancestor directory name

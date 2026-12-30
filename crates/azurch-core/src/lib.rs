@@ -540,12 +540,42 @@ impl AzurchEngine {
         sort_dir: query::SortDirection,
         exclusions: Vec<String>,
     ) -> (SearchResponse, Vec<ResolvedHit>) {
+        self.search_and_resolve_filtered(
+            raw_query,
+            "",
+            None,
+            preset,
+            case_sensitive,
+            limit,
+            sort_col,
+            sort_dir,
+            exclusions,
+        )
+    }
+
+    /// Runs a search with mandatory UI filter pills (`required_filters`) and a segment-boundary
+    /// folder/drive `scope_prefix` that cannot be bypassed by `|` / `OR` operators in `raw_query`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_and_resolve_filtered(
+        &self,
+        raw_query: &str,
+        required_filters: &str,
+        scope_prefix: Option<&str>,
+        preset: FilterPreset,
+        case_sensitive: bool,
+        limit: usize,
+        sort_col: query::SortColumn,
+        sort_dir: query::SortDirection,
+        exclusions: Vec<String>,
+    ) -> (SearchResponse, Vec<ResolvedHit>) {
         let parsed = ParsedQuery::parse_with_exclusions(
             raw_query,
             preset,
             case_sensitive,
             exclusions,
-        );
+        )
+        .with_required_filters(required_filters)
+        .with_scope_prefix(scope_prefix);
         let guard = self.index.read();
         let resp = query::execute_query_sorted(&guard, &parsed, limit, sort_col, sort_dir);
         let resolved = resp
@@ -985,5 +1015,100 @@ mod tests {
         assert_eq!(res.matches.len(), 1);
         assert_eq!(res.matches[0].file_id, med_id);
         assert_eq!(res.matches[0].line_number, 2);
+    }
+
+    #[test]
+    fn windows_drive_scope_or_precedence_and_filter_pills() {
+        let now = chrono::Utc::now().timestamp();
+        let mut idx = FileIndex::with_capacity(32);
+        let vc = idx.add_volume("C:\\".into(), "System (C:)".into(), true);
+        let vd = idx.add_volume("D:\\".into(), "Data (D:)".into(), true);
+
+        let users = idx.upsert(vc, 1, FileId::NONE, "Users", 0, now - 10, EntryFlags::DIR);
+        let dl = idx.upsert(vc, 2, users, "Downloads", 0, now - 10, EntryFlags::DIR);
+        let dl2 = idx.upsert(vc, 3, users, "Downloads2", 0, now - 10, EntryFlags::DIR);
+        let dl_pdf = idx.upsert(vc, 4, dl, "report.pdf", 2 * 1024 * 1024, now - 3600, 0);
+        let _dl2_pdf = idx.upsert(vc, 5, dl2, "decoy.pdf", 2 * 1024 * 1024, now - 3600, 0);
+        let c_toml = idx.upsert(vc, 6, users, "Cargo.toml", 512, now - 100, 0);
+
+        let d_proj = idx.upsert(vd, 10, FileId::NONE, "My Project", 0, now - 100, EntryFlags::DIR);
+        let d_rs = idx.upsert(vd, 11, d_proj, "main.rs", 150 * 1024 * 1024, now - 2 * 86_400, 0);
+        let d_toml = idx.upsert(vd, 12, d_proj, "Cargo.toml", 2 * 1024 * 1024, now - 10 * 86_400, 0);
+        let d_target = idx.upsert(vd, 13, d_proj, "target", 0, now - 100, EntryFlags::DIR);
+        let _d_target_rs = idx.upsert(vd, 14, d_target, "build.rs", 2 * 1024 * 1024, now - 100, 0);
+        let d_old_gb = idx.upsert(vd, 15, d_proj, "archive.iso", 2 * 1024 * 1024 * 1024, now - 40 * 86_400, 0);
+        let _d_bmp = idx.upsert(vd, 16, d_proj, "shot.bmp", 4096, now - 100, 0);
+        let _d_webm = idx.upsert(vd, 17, d_proj, "clip.webm", 4096, now - 100, 0);
+
+        // Drive filter with backslash or forward slash matches only D:\
+        let q_d = ParsedQuery::parse("path:\"D:\\\"", FilterPreset::All, false);
+        let res_d = execute_query(&idx, &q_d, 100);
+        assert!(res_d.hits.iter().any(|h| h.id == d_rs));
+        assert!(!res_d.hits.iter().any(|h| h.id == dl_pdf));
+        assert!(!res_d.hits.iter().any(|h| h.id == c_toml));
+
+        let q_d_fwd = ParsedQuery::parse("path:\"D:/My Project/\"", FilterPreset::All, false);
+        let res_d_fwd = execute_query(&idx, &q_d_fwd, 100);
+        assert!(res_d_fwd.hits.iter().any(|h| h.id == d_rs));
+        assert!(res_d_fwd.hits.iter().any(|h| h.id == d_proj));
+
+        // Segment-boundary scope_prefix must NOT leak into sibling "Downloads2"
+        let q_scope = ParsedQuery::parse("", FilterPreset::All, false)
+            .with_scope_prefix(Some("C:\\Users\\Downloads\\"));
+        let res_scope = execute_query(&idx, &q_scope, 100);
+        assert_eq!(res_scope.total_matched, 2); // Downloads dir + report.pdf
+        assert!(res_scope.hits.iter().any(|h| h.id == dl));
+        assert!(res_scope.hits.iter().any(|h| h.id == dl_pdf));
+
+        // Mandatory UI filters MUST apply to ALL branches of OR queries
+        let q_or_scoped = ParsedQuery::parse_with_exclusions(
+            "ext:rs | ext:toml",
+            FilterPreset::All,
+            false,
+            vec!["target".into()],
+        )
+        .with_required_filters("dm:30d size:>1mb")
+        .with_scope_prefix(Some("D:\\"));
+        let res_or_scoped = execute_query(&idx, &q_or_scoped, 100);
+        assert_eq!(res_or_scoped.total_matched, 2); // d_rs + d_toml (NOT c_toml, NOT d_target_rs!)
+        assert!(res_or_scoped.hits.iter().any(|h| h.id == d_rs));
+        assert!(res_or_scoped.hits.iter().any(|h| h.id == d_toml));
+
+        // Size filter pills: >100mb and >1gb
+        let q_100m = ParsedQuery::parse("", FilterPreset::All, false)
+            .with_required_filters("size:>100mb");
+        assert_eq!(execute_query(&idx, &q_100m, 100).total_matched, 2); // d_rs + d_old_gb
+        let q_1g = ParsedQuery::parse("", FilterPreset::All, false)
+            .with_required_filters("size:>1gb");
+        let r_1g = execute_query(&idx, &q_1g, 100);
+        assert_eq!(r_1g.total_matched, 1);
+        assert_eq!(r_1g.hits[0].id, d_old_gb);
+
+        // Date aliases: dm:thisweek, dm:thismonth, dm:1w, dm:1m, dm:1y
+        let q_week = ParsedQuery::parse("dm:thisweek file:", FilterPreset::All, false);
+        assert!(execute_query(&idx, &q_week, 100).hits.iter().any(|h| h.id == d_rs));
+        assert!(!execute_query(&idx, &q_week, 100).hits.iter().any(|h| h.id == d_toml));
+
+        let q_month = ParsedQuery::parse("dm:thismonth file:", FilterPreset::All, false);
+        assert!(execute_query(&idx, &q_month, 100).hits.iter().any(|h| h.id == d_toml));
+        assert!(!execute_query(&idx, &q_month, 100).hits.iter().any(|h| h.id == d_old_gb));
+
+        // Media preset includes bmp and webm
+        let q_media = ParsedQuery::parse("", FilterPreset::Media, false);
+        let r_media = execute_query(&idx, &q_media, 100);
+        assert_eq!(r_media.total_matched, 2);
+
+        // Exclusions apply with empty or_groups + non-empty required_clauses
+        let q_req_excl = ParsedQuery::parse_with_exclusions(
+            "",
+            FilterPreset::All,
+            false,
+            vec!["target".into()],
+        )
+        .with_required_filters("dm:7d size:>1mb")
+        .with_scope_prefix(Some("D:\\"));
+        let r_req_excl = execute_query(&idx, &q_req_excl, 100);
+        assert_eq!(r_req_excl.total_matched, 1);
+        assert_eq!(r_req_excl.hits[0].id, d_rs);
     }
 }

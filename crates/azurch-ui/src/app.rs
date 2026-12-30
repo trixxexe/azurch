@@ -596,7 +596,7 @@ impl Render for AzurchApp {
                 el.child(self.render_fm_modal(cx))
             })
             .when(self.context_menu.is_some(), |el| {
-                el.child(self.render_context_menu(cx))
+                el.child(self.render_context_menu(window, cx))
             })
             .when_some(self.toast.as_ref(), |el, toast| {
                 let alpha = self.toast_anim.value.clamp(0.0, 1.0);

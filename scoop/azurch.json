@@ -1,11 +1,11 @@
 {
-    "version": "0.2.0",
+    "version": "0.2.1",
     "description": "Fast, native Windows file searcher and dual-pane file manager written in Rust with GPUI Kit and NTFS MFT + USN Journal.",
     "homepage": "https://github.com/trixxexe/azurch",
     "license": "MIT|Apache-2.0",
     "architecture": {
         "64bit": {
-            "url": "https://github.com/trixxexe/azurch/releases/download/v0.2.0/azurch-portable-x64.zip",
+            "url": "https://github.com/trixxexe/azurch/releases/download/v0.2.1/azurch-portable-x64.zip",
             "hash": "REPLACE_WITH_SHA256"
         }
     },

@@ -1,7 +1,8 @@
 use crate::app::AzurchApp;
 use crate::icons::d2_icon;
-use crate::state::Page;
+use crate::state::{Page, ViewMode};
 use crate::theme::{format_bytes, MONO_FONT};
+use azurch_core::query::{FilterPreset, SortColumn, SortDirection};
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -66,13 +67,42 @@ impl AzurchApp {
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.page = pg;
-                                if pg == Page::Files {
-                                    let dir = this.fm_panes[this.fm_active_pane].current_dir.clone();
-                                    this.fm_navigate(this.fm_active_pane, dir, false, cx);
-                                } else if pg != Page::Settings {
-                                    this.run_search(true, cx);
-                                } else {
-                                    cx.notify();
+                                match pg {
+                                    Page::Files => {
+                                        let dir = this.fm_panes[this.fm_active_pane].current_dir.clone();
+                                        this.fm_navigate(this.fm_active_pane, dir, false, cx);
+                                    }
+                                    Page::LargestFiles => {
+                                        this.sort_col = SortColumn::Size;
+                                        this.sort_dir = SortDirection::Desc;
+                                        this.view_mode = ViewMode::List;
+                                        this.run_search(true, cx);
+                                    }
+                                    Page::RecentToday => {
+                                        this.sort_col = SortColumn::Modified;
+                                        this.sort_dir = SortDirection::Desc;
+                                        this.view_mode = ViewMode::List;
+                                        this.run_search(true, cx);
+                                    }
+                                    Page::Pinned => {
+                                        this.view_mode = ViewMode::List;
+                                        this.run_search(true, cx);
+                                    }
+                                    Page::Search => {
+                                        if let Some(tab) = this.tabs.get(this.active_tab) {
+                                            this.sort_col = tab.sort_col;
+                                            this.sort_dir = tab.sort_dir;
+                                            this.view_mode = if tab.preset == FilterPreset::Media {
+                                                ViewMode::MediaGrid
+                                            } else {
+                                                ViewMode::List
+                                            };
+                                        }
+                                        this.run_search(true, cx);
+                                    }
+                                    Page::Settings => {
+                                        cx.notify();
+                                    }
                                 }
                             }))
                             .child(
@@ -157,6 +187,9 @@ impl AzurchApp {
                                             this.folder_scope = Some(target.clone());
                                             this.drive_filter = None;
                                             this.page = Page::Search;
+                                            if this.preset != FilterPreset::Media {
+                                                this.view_mode = ViewMode::List;
+                                            }
                                             this.sync_active_tab();
                                             this.run_search(true, cx);
                                         }
@@ -212,6 +245,9 @@ impl AzurchApp {
                                             this.drive_filter = Some(root.clone());
                                             this.folder_scope = None;
                                             this.page = Page::Search;
+                                            if this.preset != FilterPreset::Media {
+                                                this.view_mode = ViewMode::List;
+                                            }
                                             this.sync_active_tab();
                                             this.run_search(true, cx);
                                         }

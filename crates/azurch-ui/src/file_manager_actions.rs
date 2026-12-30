@@ -383,6 +383,9 @@ impl AzurchApp {
                     app.show_toast(format!("{verb} {ok} item(s)"), false, cx);
                 }
                 app.fm_refresh_all(cx);
+                if app.page != Page::Files && app.page != Page::Settings {
+                    app.run_search(false, cx);
+                }
             });
         })
         .detach();
@@ -585,6 +588,9 @@ impl AzurchApp {
                     }
                     app.show_toast(msg, false, cx);
                     app.fm_refresh_all(cx);
+                    if app.page != Page::Files && app.page != Page::Settings {
+                        app.run_search(false, cx);
+                    }
                 }
                 Err(e) => app.show_toast(format!("Operation failed: {e}"), true, cx),
             });
@@ -661,6 +667,9 @@ impl AzurchApp {
                         .unwrap_or_default();
                     app.show_toast(format!("Created {n}"), false, cx);
                     app.fm_refresh_all(cx);
+                    if app.page != Page::Files && app.page != Page::Settings {
+                        app.run_search(false, cx);
+                    }
                 }
                 Err(e) => app.show_toast(format!("ZIP failed: {e}"), true, cx),
             });
@@ -688,6 +697,9 @@ impl AzurchApp {
                         .unwrap_or_default();
                     app.show_toast(format!("Extracted to {n}"), false, cx);
                     app.fm_refresh_all(cx);
+                    if app.page != Page::Files && app.page != Page::Settings {
+                        app.run_search(false, cx);
+                    }
                 }
                 Err(e) => app.show_toast(format!("Extract failed: {e}"), true, cx),
             });

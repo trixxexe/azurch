@@ -78,6 +78,7 @@ impl AzurchApp {
             };
             if !target.is_empty() {
                 self.folder_scope = Some(target);
+                self.drive_filter = None;
                 self.page = Page::Search;
                 self.sync_active_tab();
                 self.run_search(true, cx);
@@ -424,41 +425,80 @@ impl AzurchApp {
     }
 
     pub(crate) fn trash_selected(&mut self, cx: &mut Context<Self>) {
-        if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
-            let path = row.entry.full_path.clone();
-            let name = row.entry.name.clone();
-            let id = row.entry.id;
-            let eng = std::sync::Arc::clone(&self.engine);
-            self.show_toast(format!("Moving {name} to Trash..."), false, cx);
-
-            cx.spawn(async move |this, cx| {
-                let path_for_op = path.clone();
-                let res = cx
-                    .background_executor()
-                    .spawn(async move { azurch_win32::move_to_recycle_bin(&path_for_op) })
-                    .await;
-                let _ = this.update(cx, |app, cx| match res {
-                    Ok(()) => {
-                        if !id.is_none() {
-                            eng.index.write().mark_deleted_by_id(id);
-                        } else {
-                            eng.mark_path_deleted(std::path::Path::new(&path));
-                        }
-                        let orig_len = app.settings.pinned_paths.len();
-                        app.settings.pinned_paths.retain(|p| p != &path);
-                        if app.settings.pinned_paths.len() != orig_len {
-                            app.settings.save();
-                        }
-                        app.show_toast(format!("Moved {name} to Trash"), false, cx);
-                        app.run_search(false, cx);
-                    }
-                    Err(err) => {
-                        app.show_toast(format!("Trash failed for {name}: {err}"), true, cx);
-                    }
-                });
-            })
-            .detach();
+        let targets: Vec<(String, String, azurch_core::index::FileId)> =
+            if self.selected_set.len() > 1 {
+                self.selected_set
+                    .iter()
+                    .filter_map(|&i| self.results.get(i))
+                    .map(|r| (r.entry.full_path.clone(), r.entry.name.clone(), r.entry.id))
+                    .collect()
+            } else if let Some(row) = self.selected_idx.and_then(|i| self.results.get(i)) {
+                vec![(row.entry.full_path.clone(), row.entry.name.clone(), row.entry.id)]
+            } else {
+                Vec::new()
+            };
+        if targets.is_empty() {
+            return;
         }
+        let eng = std::sync::Arc::clone(&self.engine);
+        let total = targets.len();
+        if total == 1 {
+            self.show_toast(format!("Moving {} to Trash...", targets[0].1), false, cx);
+        } else {
+            self.show_toast(format!("Moving {total} items to Trash..."), false, cx);
+        }
+
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let mut trashed_paths = Vec::new();
+                    let mut last_err: Option<(String, anyhow::Error)> = None;
+                    for (path, name, id) in targets {
+                        match azurch_win32::move_to_recycle_bin(&path) {
+                            Ok(()) => {
+                                if !id.is_none() {
+                                    eng.index.write().mark_deleted_by_id(id);
+                                } else {
+                                    eng.mark_path_deleted(std::path::Path::new(&path));
+                                }
+                                trashed_paths.push(path);
+                            }
+                            Err(err) => last_err = Some((name, err)),
+                        }
+                    }
+                    (trashed_paths, last_err)
+                })
+                .await;
+            let _ = this.update(cx, |app, cx| {
+                let (trashed_paths, last_err) = res;
+                let ok_count = trashed_paths.len();
+                if ok_count > 0 {
+                    let orig_len = app.settings.pinned_paths.len();
+                    app.settings
+                        .pinned_paths
+                        .retain(|p| !trashed_paths.iter().any(|tp| tp == p));
+                    if app.settings.pinned_paths.len() != orig_len {
+                        app.settings.save();
+                    }
+                }
+                if let Some((name, err)) = last_err {
+                    if total == 1 {
+                        app.show_toast(format!("Trash failed for {name}: {err}"), true, cx);
+                    } else {
+                        app.show_toast(format!("Trashed {ok_count}/{total}, error: {err}"), true, cx);
+                    }
+                } else if total == 1 {
+                    app.show_toast("Moved to Trash", false, cx);
+                } else {
+                    app.show_toast(format!("Moved {ok_count} items to Trash"), false, cx);
+                }
+                if ok_count > 0 {
+                    app.run_search(false, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     pub(crate) fn copy_selected_path(&mut self, cx: &mut Context<Self>) {

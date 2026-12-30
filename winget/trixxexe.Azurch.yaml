@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.singleton.1.6.0.schema.json
 PackageIdentifier: trixxexe.Azurch
-PackageVersion: 0.2.0
+PackageVersion: 0.2.1
 Publisher: trixxexe
 PublisherUrl: https://github.com/trixxexe
 PackageName: Azurch
@@ -19,7 +19,7 @@ InstallerSwitches:
   SilentWithProgress: /SILENT /SUPPRESSMSGBOXES /NORESTART
 Installers:
   - Architecture: x64
-    InstallerUrl: https://github.com/trixxexe/azurch/releases/download/v0.2.0/Azurch-Setup-x64.exe
+    InstallerUrl: https://github.com/trixxexe/azurch/releases/download/v0.2.1/Azurch-Setup-x64.exe
     InstallerSha256: REPLACE_WITH_SHA256
 ManifestType: singleton
 ManifestVersion: 1.6.0

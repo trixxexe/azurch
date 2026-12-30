@@ -6,7 +6,11 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 impl AzurchApp {
-    pub(crate) fn render_context_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(crate) fn render_context_menu(
+        &self,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let p = self.palette;
         let Some(menu) = self.context_menu.clone() else {
             return div().id("ctx-empty").into_any_element();
@@ -21,8 +25,13 @@ impl AzurchApp {
         let is_img = !menu.is_dir && crate::state::is_image_ext(&ext);
         let is_zip = !menu.is_dir && matches!(ext.as_str(), "zip" | "tar" | "gz" | "7z" | "rar");
         let alpha = self.ctx_menu_anim.value.clamp(0.0, 1.0);
-        let left_px = menu.x.max(8.0);
-        let top_px = menu.y.max(8.0);
+        let vp = window.viewport_size();
+        let vp_w = f32::from(vp.width).max(320.0);
+        let vp_h = f32::from(vp.height).max(240.0);
+        let menu_w = 216.0;
+        let est_h = 440.0;
+        let left_px = menu.x.clamp(8.0, (vp_w - menu_w - 8.0).max(8.0));
+        let top_px = menu.y.clamp(8.0, (vp_h - est_h - 8.0).max(8.0));
 
         let item = |id: &'static str, icon: &'static str, label: &'static str| {
             h_flex()
@@ -228,6 +237,19 @@ impl AzurchApp {
                             this.context_menu = None;
                             if from_fm {
                                 this.fm_copy_selected(cx);
+                            } else if this.selected_set.len() > 1 {
+                                let paths: Vec<String> = this
+                                    .selected_set
+                                    .iter()
+                                    .filter_map(|&i| this.results.get(i))
+                                    .map(|r| r.entry.full_path.clone())
+                                    .collect();
+                                let n = paths.len();
+                                this.fm_clipboard = Some(FileClipboard {
+                                    paths,
+                                    is_cut: false,
+                                });
+                                this.show_toast(format!("Copied {n} items"), false, cx);
                             } else {
                                 this.fm_clipboard = Some(FileClipboard {
                                     paths: vec![path.clone()],
@@ -245,6 +267,19 @@ impl AzurchApp {
                             this.context_menu = None;
                             if from_fm {
                                 this.fm_cut_selected(cx);
+                            } else if this.selected_set.len() > 1 {
+                                let paths: Vec<String> = this
+                                    .selected_set
+                                    .iter()
+                                    .filter_map(|&i| this.results.get(i))
+                                    .map(|r| r.entry.full_path.clone())
+                                    .collect();
+                                let n = paths.len();
+                                this.fm_clipboard = Some(FileClipboard {
+                                    paths,
+                                    is_cut: true,
+                                });
+                                this.show_toast(format!("Cut {n} items"), false, cx);
                             } else {
                                 this.fm_clipboard = Some(FileClipboard {
                                     paths: vec![path.clone()],
@@ -294,6 +329,9 @@ impl AzurchApp {
                                     false,
                                     cx,
                                 );
+                                if this.page == crate::state::Page::Pinned {
+                                    this.load_pinned_results(false, cx);
+                                }
                             }
                         })),
                     )

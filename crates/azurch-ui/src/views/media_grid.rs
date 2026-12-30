@@ -56,7 +56,8 @@ impl AzurchApp {
 
                             for &orig_ix in &media_indices[start..end] {
                                 let row = &this.results[orig_ix];
-                                let selected = this.selected_idx == Some(orig_ix);
+                                let selected = this.selected_idx == Some(orig_ix)
+                                    || this.selected_set.contains(&orig_ix);
                                 row_el = row_el.child(
                                     v_flex()
                                         .id(("grid-item", orig_ix))
@@ -75,12 +76,43 @@ impl AzurchApp {
                                         })
                                         .on_click(cx.listener(
                                             move |this, ev: &ClickEvent, _, cx| {
-                                                this.select_index(orig_ix, cx);
+                                                let mods = ev.modifiers();
+                                                this.select_with_modifiers(
+                                                    orig_ix,
+                                                    mods.control,
+                                                    mods.shift,
+                                                    cx,
+                                                );
                                                 if ev.click_count() >= 2 {
                                                     this.open_selected();
                                                 }
                                             },
                                         ))
+                                        .on_mouse_down(
+                                            MouseButton::Right,
+                                            cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
+                                                if !this.selected_set.contains(&orig_ix) {
+                                                    this.select_index(orig_ix, cx);
+                                                }
+                                                if let Some(row) = this.results.get(orig_ix) {
+                                                    this.context_menu =
+                                                        Some(crate::state::ContextMenuState {
+                                                            x: f32::from(ev.position.x),
+                                                            y: f32::from(ev.position.y),
+                                                            path: row.entry.full_path.clone(),
+                                                            name: row.entry.name.clone(),
+                                                            parent_path: row
+                                                                .entry
+                                                                .parent_path
+                                                                .clone(),
+                                                            is_dir: row.entry.is_dir,
+                                                            from_fm: false,
+                                                        });
+                                                    this.ctx_menu_anim.animate_to(1.0);
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        )
                                         .child(
                                             div()
                                                 .w_full()
@@ -113,7 +145,8 @@ impl AzurchApp {
                             }
 
                             for pad in (end - start)..GRID_COLS {
-                                row_el = row_el.child(div().id(("grid-pad", pad)).flex_1());
+                                row_el = row_el
+                                    .child(div().id(("grid-pad", row_ix * GRID_COLS + pad)).flex_1());
                             }
                             rows.push(row_el);
                         }
